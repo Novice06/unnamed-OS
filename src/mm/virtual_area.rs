@@ -161,6 +161,48 @@ impl AddressSpace {
         Some(removed)
     }
 
+    pub fn unmap_range(&mut self, start: VirtAddr, pages: u64) {
+        if pages == 0 {
+            return;
+        }
+
+        let req_start = start.0;
+        let req_end = req_start.saturating_add(pages.saturating_mul(0x1000));
+
+        let mut new_areas = Vec::with_capacity(self.areas.len() + 1);
+
+        for area in self.areas.drain(..) {
+            let vma_start = area.start.0;
+            let vma_end = area.end().0;
+
+            // no overlap
+            if vma_end <= req_start || vma_start >= req_end {
+                new_areas.push(area);
+                continue;
+            }
+
+            let overlap_start = vma_start.max(req_start);
+            let overlap_end = vma_end.min(req_end);
+            let overlap_pages = ((overlap_end - overlap_start) / 0x1000) as usize;
+
+            paging::dealloc_pages_low(self.pml4, VirtAddr(overlap_start), overlap_pages).unwrap();
+
+            // shrinking the area to the left
+            if vma_start < overlap_start {
+                let left_pages = (overlap_start - vma_start) / 0x1000;
+                new_areas.push(VirtualArea::new(VirtAddr(vma_start), left_pages, area.flags).unwrap());
+            }
+
+            // shrinking to the right
+            if overlap_end < vma_end {
+                let right_pages = (vma_end - overlap_end) / 0x1000;
+                new_areas.push(VirtualArea::new(VirtAddr(overlap_end), right_pages, area.flags).unwrap());
+            }
+        }
+
+        self.areas = new_areas;
+    }
+
     pub fn clean(&mut self) {
         while let Some(removed) = self.areas.pop() {
             let _ = paging::dealloc_pages_low(self.pml4, removed.start, removed.pages as usize);

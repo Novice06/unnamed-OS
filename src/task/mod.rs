@@ -64,7 +64,7 @@ impl ProcessState {
 
 pub struct Process {
     pub pid: PID,
-    ppid: AtomicUsize,
+    pub ppid: AtomicUsize,
     state: AtomicU8,
     pub addr_space: Mutex<AddressSpace>,
     cr3: PhyAddr,

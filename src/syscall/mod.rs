@@ -1,9 +1,12 @@
 pub mod fs;
 pub mod proc;
+pub mod memory;
+
+use core::sync::atomic::Ordering;
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{TrapFrame, disable_interrupts, enable_interrupts, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::TaskError, vfs::VfsError};
+use crate::{TrapFrame, disable_interrupts, enable_interrupts, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::TaskError, vfs::VfsError};
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -161,8 +164,11 @@ static SYSCALL_TABLE: [Option<SyscallFn>; NUM_SYSCALLS] = {
     table[218] = Some(set_tid_address);
     table[231] = Some(exit_group);
     table[39] = Some(getpid);
+    table[110] = Some(getppid);
+    table[186] = Some(gettid);
     table[22] = Some(pipe);
     table[293] = Some(pipe2);
+    table[9] = Some(mmap);
 
     table
 };
@@ -478,6 +484,20 @@ fn pipe2(frame: &mut TrapFrame) {
     frame.rax = 0;
 }
 
+fn mmap(frame: &mut TrapFrame) {
+    let addr = if frame.rdi == 0 {None} else {Some(VirtAddr(frame.rdi))};
+    let len = frame.rsi as usize;
+    let prot = frame.rdx as i32;
+    let flags = frame.r10 as i32;
+    let fd = frame.r8 as usize;
+    let offset = frame.r9 as i64;
+
+    match sys_mmap(addr, len, prot, flags, fd, offset) {
+        Ok(addr) => frame.rax = addr.0,
+        Err(e) => return_errno!(frame, e)
+    }
+}
+
 fn wait4(frame: &mut TrapFrame) {
     let pid = frame.rdi as isize;
     let mut status: u32 = 0;
@@ -506,6 +526,17 @@ fn wait4(frame: &mut TrapFrame) {
 
 fn getpid(frame: &mut TrapFrame) {
     frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap()).process.pid as u64;
+}
+
+fn getppid(frame: &mut TrapFrame) {
+    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap())
+    .process
+    .ppid
+    .load(Ordering::Relaxed) as u64;
+}
+
+fn gettid(frame: &mut TrapFrame) {
+    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap()).tid as u64;
 }
 
 fn fork(frame: &mut TrapFrame) {

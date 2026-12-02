@@ -8,6 +8,7 @@
  */
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,6 +28,14 @@ int main(void)
     open(CONSOLE, O_WRONLY); /* fd 2 */
 
     say("[init] pid 1 started\n");
+
+    void* allocated = malloc(0x1000);
+
+    if (allocated != NULL) {
+        
+        printf("[init] successfully allocated at 0x%lx", allocated);
+        fflush(stdout);
+    }
 
     pid_t p = fork();
     if (p < 0) {

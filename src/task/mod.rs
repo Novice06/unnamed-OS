@@ -1,6 +1,6 @@
 pub mod scheduler;
 
-use core::{cell::UnsafeCell, sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{self, AcqRel, Acquire, Relaxed, Release}}};
+use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{self, AcqRel, Acquire, Relaxed, Release}}};
 
 use alloc::{collections::BTreeMap, string::ToString, sync::{Arc, Weak}, vec::Vec};
 
@@ -66,6 +66,7 @@ pub struct Process {
     pub pid: PID,
     pub ppid: AtomicUsize,
     state: AtomicU8,
+    death_warrant: AtomicBool,
     pub addr_space: Mutex<AddressSpace>,
     cr3: PhyAddr,
     children: SpinLockIrqSave<Vec<Arc<Process>>>,
@@ -86,6 +87,7 @@ impl Process {
             pid: id,
             ppid: AtomicUsize::new(0),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
+            death_warrant: AtomicBool::new(false),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(pml4))),
             cr3: PhyAddr(kernel_cr3),
             children: SpinLockIrqSave::new(Vec::new()),
@@ -116,6 +118,7 @@ impl Process {
             pid: id,
             ppid: AtomicUsize::new(pid),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
+            death_warrant: AtomicBool::new(false),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
@@ -147,6 +150,7 @@ impl Process {
             pid: child_id,
             ppid: AtomicUsize::new(self.pid),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
+            death_warrant: AtomicBool::new(false),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
@@ -603,9 +607,28 @@ pub fn exit_thread(code: i32) -> ! {
     unreachable!("shouldnt get here !!");
 }
 
+pub fn kill_remaining_threads() -> Result<(), ()> {
+    let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+
+    // put a death warrant on this process
+    if current_proc.death_warrant.swap(true, Ordering::AcqRel) {
+        return Err(()); // this means we already are wanted for dead and should die
+    }
+
+    loop {
+        if current_proc.threads.lock().len() <= 1 { break; }
+
+        scheduler::yield_task();
+    }
+
+    current_proc.death_warrant.store(false, Ordering::Release);
+
+    Ok(())
+}
+
 pub fn exit_process(code: i32) -> ! {
 
-    // TODO: kill all other threads !!
+    let _ = kill_remaining_threads();   // because either way we're gonna die
 
     exit_thread(code);
 }
@@ -709,4 +732,17 @@ pub extern "C" fn TASK_create_init_process() {
     let init_proc = TASK_MANAGER.add_process(init_proc, pid);
 
     spawn_kernel_thread(VirtAddr(init_launcher as *const u64 as u64), init_proc);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn TASK_before_usermode(_frame: *mut crate::TrapFrame) {
+    unsafe { crate::enable_interrupts(); }
+
+    let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+
+    if current_proc.death_warrant.load(Ordering::Acquire) {
+        exit_thread(0)
+    }
+
+    unsafe { crate::disable_interrupts(); }
 }

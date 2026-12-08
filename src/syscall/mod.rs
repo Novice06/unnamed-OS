@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{TrapFrame, disable_interrupts, enable_interrupts, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::TaskError, vfs::VfsError};
+use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::TaskError, vfs::VfsError};
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -117,8 +117,8 @@ impl From<TaskError> for Errno {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn SYSCALL_dispatcher(frame: *mut TrapFrame) {
-    unsafe {enable_interrupts();}
+extern "C" fn SYSCALL_dispatcher(frame: *mut TrapFrame) {
+    unsafe { crate::enable_interrupts(); }
 
     let frame = unsafe {
         &mut *frame
@@ -131,7 +131,7 @@ pub extern "C" fn SYSCALL_dispatcher(frame: *mut TrapFrame) {
         frame.rax = Errno::ENOSYS.to_ret() as u64;
     };
 
-    unsafe {disable_interrupts();}
+    unsafe { crate::disable_interrupts(); }
 }
 
 const NUM_SYSCALLS: usize = 512;

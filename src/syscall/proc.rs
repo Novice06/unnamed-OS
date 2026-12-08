@@ -1,6 +1,6 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{WaitError, exit_process, scheduler::yield_task, wait_anychildproc, wait_process}, vfs};
+use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{self, WaitError, exit_process, scheduler::yield_task, wait_anychildproc, wait_process}, vfs};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -279,8 +279,6 @@ fn build_new_stack(path: &str, VirtAddr(stack_top): VirtAddr, elf: vfs::elf::Loa
     return rsp; // new stack top
 }
 
-
-// TODO: there is a memory leakage for temp_cr3 and tmp_addr_space every time we do an early return
 pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<(), Errno> {
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
 
@@ -314,7 +312,9 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
         };
         tmp_addr_space.insert(stack_area).ok_or(Errno::ENOEXEC)?;
 
-        // TODO: kill all running threads
+        if let Err(_) = task::kill_remaining_threads() {
+            return Err(Errno::EINTR);   // this means we are already expected to die
+        }
 
         current_process.close_cloexec_res();
         AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.lock());

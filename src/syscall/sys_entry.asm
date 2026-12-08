@@ -1,4 +1,5 @@
 extern SYSCALL_dispatcher
+extern TASK_before_usermode
 
 KERNEL_RSP equ 8
 USER_RSP_TMP equ 16
@@ -42,6 +43,9 @@ SYSCALL_entry :
 
     mov rdi, rsp        ; pass pointer to stack to C, so we can access all the pushed information
     call SYSCALL_dispatcher
+
+    mov rdi, rsp
+    call TASK_before_usermode
 
     pop rax             ; restore old segment
     mov ds, ax

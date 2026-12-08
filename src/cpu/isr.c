@@ -3,6 +3,8 @@
 #include <display/serial.h>
 #include <utils/utils.h>
 
+#include <task/rust_interface.h>
+
 #include "isr.h"
 
 static const char* const g_Exceptions[] = {
@@ -70,6 +72,9 @@ void ISR_handler(TrapFrame* regs)
         SERIAL_puts("KERNEL PANIC!\n");
         hcf();
     }
+
+    // we come from usermode
+    if ((regs->cs & 3) == 3) TASK_before_usermode(regs);
 }
 
 void ISR_registerNewHandler(int interrupt, ISRHandler handler)

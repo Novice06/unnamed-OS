@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -236,7 +237,8 @@ static int t_inventory(void)
         {79, "getcwd"}, {80, "chdir"},  {83, "mkdir"},      {87, "unlink"},
         {102, "getuid"}, {110, "getppid"}, {186, "gettid"}, {202, "futex"},
         {217, "getdents64"}, {228, "clock_gettime"}, {262, "newfstatat"},
-        {292, "dup3"}, {293, "pipe2"},
+        {292, "dup3"}, {293, "pipe2"}, {62, "kill"}, {127, "rt_sigpending"},
+        {200, "tkill"}, {234, "tgkill"},
     };
     int missing = 0;
     say("    missing:");
@@ -665,7 +667,6 @@ static int t_fork_fds(void)
     EXPECT(p >= 0);
     if (p == 0) {
         int f = open(FP("t_off"), O_RDONLY);
-        say("here !");
         _exit(f < 0 ? 255 : f);
     }
     int pf = open(FP("t_off"), O_RDONLY);
@@ -991,6 +992,417 @@ static int t_exec_fail(void)
     return T_PASS;
 }
 
+/* ------------------------------------------------------------------ signals */
+
+static void delay(void) /* user-mode busy wait: several timer ticks, whatever the syscall speed */
+{
+    for (volatile long i = 0; i < 30000000L; i++)
+        ;
+}
+
+static void child_spin(void) /* runs user code for a while, then exits with 99 */
+{
+    for (volatile long i = 0; i < 300000000L; i++)
+        ;
+    _exit(99);
+}
+
+static int syscall_missing(long nr)
+{
+    errno = 0;
+    syscall(nr, 0x7fffffffL, 0L, 0L, 0L, 0L, 0L);
+    return errno == ENOSYS;
+}
+
+static int died_of(int st, int sig)
+{
+    return WIFSIGNALED(st) && WTERMSIG(st) == sig;
+}
+
+/* every signal whose default action is "terminate" (or core) must kill a running child */
+static int kill_expect_signal(int sig)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0)
+        child_spin();
+    EXPECT(kill(p, sig) == 0);
+    int st = 0;
+    EXPECT(waitpid(p, &st, 0) == p);
+    if (!died_of(st, sig))
+        FAILF("signal %d: wait status 0x%x (%s)", sig, st,
+              WIFEXITED(st) ? "the child exited normally instead" : "not killed by that signal");
+    return T_PASS;
+}
+
+static int t_kill_default(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    static const int sigs[] = { SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM,
+                                SIGKILL, SIGQUIT, SIGABRT, SIGSEGV, SIGFPE, SIGILL };
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        int r = kill_expect_signal(sigs[i]);
+        if (r != T_PASS)
+            return r;
+    }
+    return T_PASS;
+}
+
+/* signals ignored by default must not disturb the child */
+static int t_kill_ignored(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0)
+        _exit(wait_for_file(FP("t_sigflag1")) == 0 ? 7 : 99);
+    EXPECT(kill(p, SIGURG) == 0);
+    EXPECT(kill(p, SIGWINCH) == 0);
+    EXPECT(kill(p, SIGCHLD) == 0);
+    EXPECT(kill(p, SIGCONT) == 0); /* continuing a process that is not stopped does nothing */
+    delay();
+    int st = 0;
+    pid_t r = waitpid(p, &st, WNOHANG);
+    if (r != 0)
+        FAILF("the child died (waitpid=%d, status 0x%x) of an ignored signal", (int)r, st);
+    EXPECT(make_file(FP("t_sigflag1"), "go", 0644) == 0);
+    EXPECT(reap(p) == 7);
+    return T_PASS;
+}
+
+static int t_kill_errors(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    EXPECT_ERR(kill(0x7ffffff0, SIGTERM), ESRCH);
+    EXPECT_ERR(kill(0x7ffffff0, 0), ESRCH);
+
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0)
+        _exit(wait_for_file(FP("t_sigflag2")) == 0 ? 7 : 99);
+    EXPECT(kill(p, 0) == 0); /* signal 0: existence check, nothing is delivered */
+    EXPECT_ERR(kill(p, 1000), EINVAL);
+    delay();
+    EXPECT(make_file(FP("t_sigflag2"), "go", 0644) == 0);
+    EXPECT(reap(p) == 7); /* the null signal must not have disturbed it */
+
+    if (!syscall_missing(SYS_getpid))
+        EXPECT(kill(getpid(), 0) == 0);
+    return T_PASS;
+}
+
+static int sigmask_body(void)
+{
+    sigset_t set, old, cur;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    EXPECT(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0); /* set == NULL: only read the mask */
+    EXPECT(sigismember(&cur, SIGUSR1) == 1 && sigismember(&cur, SIGUSR2) == 1);
+    EXPECT(sigismember(&cur, SIGTERM) == 0 && sigismember(&cur, SIGINT) == 0);
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    EXPECT(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0);
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0);
+    EXPECT(sigismember(&cur, SIGUSR1) == 0 && sigismember(&cur, SIGUSR2) == 1);
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    EXPECT(sigprocmask(SIG_SETMASK, &set, &old) == 0);
+    EXPECT(sigismember(&old, SIGUSR2) == 1 && sigismember(&old, SIGUSR1) == 0); /* oldset = the previous mask */
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0);
+    EXPECT(sigismember(&cur, SIGTERM) == 1 && sigismember(&cur, SIGUSR2) == 0);
+
+    /* bit n-1 <-> signal n: SIGHUP is signal 1, SIGSYS is signal 31 */
+    sigemptyset(&set);
+    sigaddset(&set, SIGHUP);
+    sigaddset(&set, SIGSYS);
+    EXPECT(sigprocmask(SIG_SETMASK, &set, NULL) == 0);
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0);
+    EXPECT(sigismember(&cur, SIGHUP) == 1 && sigismember(&cur, SIGSYS) == 1);
+    EXPECT(sigismember(&cur, SIGINT) == 0 && sigismember(&cur, SIGUSR1) == 0);
+
+    /* SIGKILL and SIGSTOP can never be blocked */
+    sigfillset(&set);
+    EXPECT(sigprocmask(SIG_SETMASK, &set, NULL) == 0);
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0);
+    EXPECT(sigismember(&cur, SIGKILL) == 0 && sigismember(&cur, SIGSTOP) == 0);
+    EXPECT(sigismember(&cur, SIGTERM) == 1 && sigismember(&cur, SIGUSR1) == 1);
+
+    /* the mask is inherited by fork */
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    EXPECT(sigprocmask(SIG_SETMASK, &set, NULL) == 0);
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        sigset_t m;
+        if (sigprocmask(SIG_BLOCK, NULL, &m) != 0)
+            _exit(1);
+        _exit(sigismember(&m, SIGUSR2) == 1 && sigismember(&m, SIGUSR1) == 0 ? 0 : 2);
+    }
+    EXPECT(reap(p) == 0);
+
+    /* raw syscall errors */
+    EXPECT_ERR(syscall(SYS_rt_sigprocmask, 99, &set, NULL, 8), EINVAL);        /* bad "how" */
+    EXPECT_ERR(syscall(SYS_rt_sigprocmask, SIG_BLOCK, &set, NULL, 4), EINVAL); /* wrong sigset size */
+    EXPECT_ERR(syscall(SYS_rt_sigprocmask, SIG_BLOCK, (void *)1, NULL, 8), EFAULT);
+    EXPECT_ERR(syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, (void *)1, 8), EFAULT);
+    return T_PASS;
+}
+
+static int t_sigmask(void)
+{
+    if (syscall_missing(SYS_rt_sigprocmask)) {
+        say("    rt_sigprocmask is not implemented\n");
+        return T_SKIP;
+    }
+    return guarded(sigmask_body); /* in a child: do not leave a blocked mask behind */
+}
+
+/* a blocked signal stays pending, and is delivered the moment it is unblocked */
+static int blocked_pending_body(void)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &s, NULL) != 0)
+            _exit(1);
+        if (make_file(FP("t_sigready"), "r", 0644) != 0)
+            _exit(2);
+        if (wait_for_file(FP("t_sigunblock")) != 0)
+            _exit(3);
+        sigprocmask(SIG_UNBLOCK, &s, NULL); /* the pending SIGTERM is delivered right here */
+        _exit(55);                          /* reaching this line means the signal was lost */
+    }
+    EXPECT(wait_for_file(FP("t_sigready")) == 0);
+    EXPECT(kill(p, SIGTERM) == 0);
+    delay();
+    int st = 0;
+    pid_t r = waitpid(p, &st, WNOHANG);
+    if (r != 0)
+        FAILF("the child died (waitpid=%d, status 0x%x) although SIGTERM is blocked", (int)r, st);
+    EXPECT(make_file(FP("t_sigunblock"), "go", 0644) == 0);
+    EXPECT(waitpid(p, &st, 0) == p);
+    if (!died_of(st, SIGTERM))
+        FAILF("after unblocking: status 0x%x (exit code 55 = the pending signal was lost)", st);
+    return T_PASS;
+}
+
+static int t_blocked_pending(void)
+{
+    if (syscall_missing(SYS_kill) || syscall_missing(SYS_rt_sigprocmask)) {
+        say("    kill or rt_sigprocmask is not implemented\n");
+        return T_SKIP;
+    }
+    return guarded(blocked_pending_body);
+}
+
+/* ---- SIGSTOP / SIGCONT: progress is measured by the size of a file the child appends to */
+
+static long count_bytes(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    long total = 0;
+    char buf[1024];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        total += n;
+    }
+    close(fd);
+    return total;
+}
+
+static int wait_progress(const char *path, long at_least)
+{
+    for (int i = 0; i < 3000; i++) {
+        if (count_bytes(path) >= at_least)
+            return 0;
+        for (volatile long j = 0; j < 1000000L; j++)
+            ;
+    }
+    return -1;
+}
+
+static int stop_cont_body(void)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        int fd = open(FP("t_sigprog"), O_CREAT | O_WRONLY | O_APPEND, 0644);
+        if (fd < 0)
+            _exit(1);
+        for (long i = 0; i < 300000; i++) {
+            if (write(fd, "x", 1) != 1)
+                _exit(2);
+            for (volatile int k = 0; k < 200; k++) /* slow the child down a little */
+                __asm__ volatile("pause");
+        }
+        _exit(99);
+    }
+    EXPECT(wait_progress(FP("t_sigprog"), 50) == 0);
+
+    EXPECT(kill(p, SIGSTOP) == 0);
+    delay(); /* the stop takes effect at the child's next return to user mode */
+    long c1 = count_bytes(FP("t_sigprog"));
+    delay();
+    long c2 = count_bytes(FP("t_sigprog"));
+    if (c1 < 50 || c2 != c1)
+        FAILF("the child kept running while stopped: %ld -> %ld bytes", c1, c2);
+
+    EXPECT(kill(p, SIGCONT) == 0);
+    if (wait_progress(FP("t_sigprog"), c1 + 50) != 0)
+        FAILF("the child never resumed after SIGCONT (still %ld bytes)", count_bytes(FP("t_sigprog")));
+
+    EXPECT(kill(p, SIGKILL) == 0);
+    int st = 0;
+    EXPECT(waitpid(p, &st, 0) == p);
+    if (!died_of(st, SIGKILL))
+        FAILF("final status 0x%x, want death by SIGKILL", st);
+    return T_PASS;
+}
+
+static int t_stop_cont(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    return guarded(stop_cont_body);
+}
+
+/* SIGKILL must work on a stopped process: its threads sleep in the stop queue */
+static int kill_stopped_body(void)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0)
+        child_spin();
+    EXPECT(kill(p, SIGSTOP) == 0);
+    delay();
+    EXPECT(kill(p, SIGKILL) == 0);
+    int st = 0;
+    EXPECT(waitpid(p, &st, 0) == p);
+    if (!died_of(st, SIGKILL))
+        FAILF("status 0x%x, want death by SIGKILL", st);
+    return T_PASS;
+}
+
+static int t_kill_stopped(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    return guarded(kill_stopped_body);
+}
+
+/* a process blocked in the kernel (read on an empty pipe) must still be killable:
+ * needs sleeps that a signal can interrupt */
+static int kill_reader_body(void)
+{
+    static const int sigs[] = { SIGKILL, SIGTERM };
+    for (size_t i = 0; i < 2; i++) {
+        int fds[2];
+        EXPECT(pipe(fds) == 0);
+        pid_t p = fork();
+        EXPECT(p >= 0);
+        if (p == 0) {
+            char c;
+            (void)!read(fds[0], &c, 1); /* both ends stay open: it blocks */
+            _exit(1);
+        }
+        delay();
+        EXPECT(kill(p, sigs[i]) == 0);
+        int st = 0;
+        EXPECT(waitpid(p, &st, 0) == p);
+        if (!died_of(st, sigs[i]))
+            FAILF("signal %d: status 0x%x, the blocked reader was not killed", sigs[i], st);
+        close(fds[0]);
+        close(fds[1]);
+    }
+    return T_PASS;
+}
+
+static int t_kill_reader(void)
+{
+    if (syscall_missing(SYS_kill)) {
+        say("    kill is not implemented\n");
+        return T_SKIP;
+    }
+    return guarded(kill_reader_body);
+}
+
+#ifdef TEST_KERNEL_SIGNALS
+/* Signals generated BY THE KERNEL. Build with -DTEST_KERNEL_SIGNALS once page
+ * faults / exceptions / SIGPIPE raise signals: until then a user-mode fault
+ * panics the kernel, which is why this group is opt-in. */
+static void do_segv_null(void)   { *(volatile int *)0 = 1; }
+static void do_segv_kernel(void) { (void)*(volatile int *)0xFFFF800000001000UL; }
+static void do_ill(void)         { __asm__ volatile("ud2"); }
+static void do_fpe(void) /* a real div: the compiler would fold "1 / z" into a comparison */
+{
+    __asm__ volatile("xor %%edx, %%edx\n\tmov $1, %%eax\n\txor %%ecx, %%ecx\n\tdiv %%ecx"
+                     ::: "eax", "ecx", "edx", "cc");
+}
+static void do_hlt(void)         { __asm__ volatile("hlt"); } /* privileged: #GP in ring 3 */
+static void do_sigpipe(void)
+{
+    int f[2];
+    signal(SIGPIPE, SIG_DFL);
+    if (pipe(f))
+        _exit(97);
+    close(f[0]);
+    (void)!write(f[1], "x", 1);
+    _exit(98); /* surviving the write means no SIGPIPE */
+}
+
+static int fault_expect(const char *what, void (*fault)(void), int sig)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        fault();
+        _exit(99);
+    }
+    int st = 0;
+    EXPECT(waitpid(p, &st, 0) == p);
+    if (!died_of(st, sig))
+        FAILF("%s: wait status 0x%x, want death by signal %d", what, st, sig);
+    return T_PASS;
+}
+
+static int t_fault_signals(void)
+{
+    int r;
+    if ((r = fault_expect("write to NULL", do_segv_null, SIGSEGV)) != T_PASS) return r;
+    if ((r = fault_expect("read of a kernel address", do_segv_kernel, SIGSEGV)) != T_PASS) return r;
+    if ((r = fault_expect("hlt in ring 3", do_hlt, SIGSEGV)) != T_PASS) return r;
+    if ((r = fault_expect("ud2", do_ill, SIGILL)) != T_PASS) return r;
+    if ((r = fault_expect("division by zero", do_fpe, SIGFPE)) != T_PASS) return r;
+    return fault_expect("write to a pipe without readers", do_sigpipe, SIGPIPE);
+}
+#endif
+
 /* -------------------------------------- 6. CPU state across context switches */
 
 static uint64_t mix(uint64_t seed, long n)
@@ -1079,6 +1491,17 @@ static const struct test tests[] = {
     { "pipe2_flags",       t_pipe2_flags },
     { "execve",            t_execve },
     { "execve_failures",   t_exec_fail },
+    { "kill_default",      t_kill_default },
+    { "kill_ignored",      t_kill_ignored },
+    { "kill_errors",       t_kill_errors },
+    { "sigprocmask",       t_sigmask },
+    { "blocked_pending",   t_blocked_pending },
+    { "sigstop_sigcont",   t_stop_cont },
+    { "kill_stopped",      t_kill_stopped },
+    { "kill_blocked_read", t_kill_reader },
+#ifdef TEST_KERNEL_SIGNALS
+    { "kernel_signals",    t_fault_signals },
+#endif
     { "cpu_state_preempt", t_cpu_state },
 };
 
@@ -1091,6 +1514,10 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0)
         return exec_child(argc, argv);
 
+#ifdef HOST_TEST
+    struct rlimit nocore = { 0, 0 };
+    setrlimit(RLIMIT_CORE, &nocore); /* the signal tests kill children with SIGSEGV etc. */
+#endif
 #ifndef HOST_TEST
     /* the kernel does not open stdio for init yet */
     if (write(1, "", 0) < 0 && errno == EBADF) {

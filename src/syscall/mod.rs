@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::TaskError, vfs::VfsError};
+use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::{self, TaskError}, vfs::VfsError};
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -169,6 +169,8 @@ static SYSCALL_TABLE: [Option<SyscallFn>; NUM_SYSCALLS] = {
     table[22] = Some(pipe);
     table[293] = Some(pipe2);
     table[9] = Some(mmap);
+    table[62] = Some(kill);
+    table[14] = Some(rt_sigprocmask);
 
     table
 };
@@ -537,6 +539,66 @@ fn getppid(frame: &mut TrapFrame) {
 
 fn gettid(frame: &mut TrapFrame) {
     frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap()).tid as u64;
+}
+
+fn kill(frame: &mut TrapFrame) {
+    let pid = frame.rdi as usize;
+    let signum = frame.rsi as usize;
+
+    if pid < 2 || signum > 31 {
+        return_errno!(frame, Errno::EINVAL)
+    }
+
+    let Some(proc) = task::TASK_MANAGER.get_process(pid) else {
+        return_errno!(frame, Errno::ESRCH)
+    };
+
+    frame.rax = 0;
+    if signum == 0 { return; }
+
+    task::signal::send_signal(&proc, signum);
+}
+
+fn rt_sigprocmask(frame: &mut TrapFrame) {
+    if frame.r10 != 8 { return_errno!(frame, Errno::EINVAL) }
+
+    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap());
+    frame.rax = 0;
+
+    let mut old_set = if frame.rsi == 0 {
+        current_thread.blocked_signals.load(Ordering::Acquire)
+    } else {
+        let how = frame.rdi;
+        let set = {
+        let set: u64 = 0;
+            if let Some(e) = copy_from_user(core::ptr::from_ref(&set) as *mut u8, frame.rsi, core::mem::size_of_val(&set)).err() {
+                return_errno!(frame, e)
+            }
+
+            set << 1    // because the user uses n-1 bit mask
+        };
+
+        match how {
+            0 => current_thread.blocked_signals.fetch_or(set, Ordering::AcqRel),
+            1 => current_thread.blocked_signals.fetch_and(!set, Ordering::AcqRel),
+            2 => {
+                let prev = current_thread.blocked_signals.load(Ordering::Acquire);
+                current_thread.blocked_signals.store(set, Ordering::Release);
+
+                prev
+            },
+            _ => return_errno!(frame, Errno::EINVAL)
+        }
+    };
+
+    old_set &= !(1 << 9 | 1 << 19); // making sure the user sees that kill and stop arent blocked!
+    old_set = old_set >> 1;
+
+    if frame.rdx != 0 {
+        if let Some(e) = copy_to_user(frame.rdx, core::ptr::from_ref(&old_set) as *const u8, core::mem::size_of_val(&old_set)).err() {
+            return_errno!(frame, e)
+        }
+    }
 }
 
 fn fork(frame: &mut TrapFrame) {

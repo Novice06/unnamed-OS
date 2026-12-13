@@ -299,6 +299,8 @@ pub fn sys_writev(fd: usize, buffers: Vec<Vec<u8>>) -> Result<usize, Errno> {
 }
 
 pub fn sys_pipe(flags: u32) -> Result<(usize, usize), Errno> {
+    if (flags & O_APPEND) != 0 { return Err(Errno::EINVAL); }
+    
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
     let (reader, writer) = pipe::create();
 

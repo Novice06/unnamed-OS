@@ -1,6 +1,7 @@
 pub mod scheduler;
+pub mod signal;
 
-use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{self, AcqRel, Acquire, Relaxed, Release}}};
+use core::{cell::UnsafeCell, sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{self, AcqRel, Acquire, Relaxed, Release}}};
 
 use alloc::{collections::BTreeMap, string::ToString, sync::{Arc, Weak}, vec::Vec};
 
@@ -40,6 +41,27 @@ pub struct FileDescriptor {
     pub is_cloexec: bool,
 }
 
+#[derive(PartialEq)]
+enum Reason {
+    SIGNAL(usize, bool),
+    EXIT(u8),
+    SIBLINGS,
+}
+
+struct Signal {
+    // action:
+    shared_pending: u64,
+    group_exit: Option<Reason>,
+    stopped: bool,
+    stop_queue: Vec<Arc<Thread>>
+}
+
+impl Signal {
+    const fn new() -> Self {
+        Self { shared_pending: 0, group_exit: None, stopped: false, stop_queue: Vec::new() }
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum ProcessState {
@@ -66,7 +88,7 @@ pub struct Process {
     pub pid: PID,
     pub ppid: AtomicUsize,
     state: AtomicU8,
-    death_warrant: AtomicBool,
+    signals: SpinLockIrqSave<Signal>,
     pub addr_space: Mutex<AddressSpace>,
     cr3: PhyAddr,
     children: SpinLockIrqSave<Vec<Arc<Process>>>,
@@ -74,6 +96,7 @@ pub struct Process {
     status: AtomicU32,
     pub resources: Mutex<[Option<FileDescriptor>; Self::MAX_RESOURCES]>,
     pub current_dir: Arc<dyn Vnode>,
+    // when adding new members dont forget to check if it cant be inherited by the children in the give_birth method
 }
 
 impl Process {
@@ -87,7 +110,7 @@ impl Process {
             pid: id,
             ppid: AtomicUsize::new(0),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
-            death_warrant: AtomicBool::new(false),
+            signals: SpinLockIrqSave::new(Signal::new()),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(pml4))),
             cr3: PhyAddr(kernel_cr3),
             children: SpinLockIrqSave::new(Vec::new()),
@@ -118,7 +141,7 @@ impl Process {
             pid: id,
             ppid: AtomicUsize::new(pid),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
-            death_warrant: AtomicBool::new(false),
+            signals: SpinLockIrqSave::new(Signal::new()),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
@@ -150,7 +173,7 @@ impl Process {
             pid: child_id,
             ppid: AtomicUsize::new(self.pid),
             state: AtomicU8::new(ProcessState::ALIVE as u8),
-            death_warrant: AtomicBool::new(false),
+            signals: SpinLockIrqSave::new(Signal::new()),
             addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
@@ -159,7 +182,10 @@ impl Process {
             resources: Mutex::new(core::array::from_fn(|_| None)),
             current_dir: self.current_dir.clone()
         };
+
+        // stuff inherited for the parent
         AddressSpace::clone(&*self.addr_space.lock(), &mut *child.addr_space.lock());
+
 
         for (idx, resource) in self.resources.lock().iter().enumerate() {
             if let Some(res) = resource {
@@ -302,6 +328,8 @@ pub struct Thread {
     fs_base: AtomicU64,
     sse_state: SSEState,
     entry_point: VirtAddr,
+    pending_signals: AtomicU64,
+    pub blocked_signals: AtomicU64
     // dont forget when adding new entries to check the derive_in method
 }
 
@@ -320,7 +348,9 @@ impl Thread {
             kernel_stack: stack, 
             fs_base: AtomicU64::new(0),
             sse_state: SSEState::new(),
-            entry_point: VirtAddr(0) 
+            entry_point: VirtAddr(0),
+            pending_signals: AtomicU64::new(0),
+            blocked_signals: AtomicU64::new(0),
         }
     }
 
@@ -346,7 +376,9 @@ impl Thread {
             kernel_stack, 
             fs_base: AtomicU64::new(0),
             sse_state: SSEState::new(),
-            entry_point
+            entry_point,
+            pending_signals: AtomicU64::new(0),
+            blocked_signals: AtomicU64::new(0),
         })
     }
 
@@ -355,6 +387,7 @@ impl Thread {
 
         new.set_fs(self.get_fs());
         new.sse_state.data.copy_from_slice(&self.sse_state.data[..]);
+        new.blocked_signals.store(self.blocked_signals.load(Ordering::Acquire), Ordering::Release);
 
         Ok(new)
     }
@@ -476,7 +509,7 @@ impl TaskManager {
         self.processes.lock().remove(&id)
     }
 
-    fn get_process(&self, id: PID) -> Option<Arc<Process>> {
+    pub fn get_process(&self, id: PID) -> Option<Arc<Process>> {
         self.processes.lock().get(&id).cloned()
     }
 
@@ -590,11 +623,25 @@ pub fn exit_thread(code: i32) -> ! {
 
             init.children.lock().extend(children);
 
+            // should put this in dedicated function
             this_process.close_resource();
             this_process.addr_space.lock().clean();
 
-            let status = this_process.status.load(Ordering::Relaxed);
-            this_process.status.store(((code as u32 & 0xff) << 8) | status, Ordering::Relaxed);
+            let (code, signum, core) = if let Some(reason) = &this_process.signals.lock().group_exit {
+                match reason {
+                    Reason::EXIT(code) => (*code as u32, 0, 0),
+                    Reason::SIGNAL(signum, core) => {
+                        let c = if *core { 1 } else { 0 };
+                        (0, *signum, c)
+                    },
+                    _ => unreachable!("we are the last thread killed any other way ??")
+                }
+            } else {
+                (code as u32, 0, 0)
+            };
+
+            let status = ((code & 0xff) << 8) | signum as u32 & 0x7f | core << 7;
+            this_process.status.store(status, Ordering::Relaxed);
             this_process.set_state(ProcessState::ZOMBIE);
         }
 
@@ -607,28 +654,50 @@ pub fn exit_thread(code: i32) -> ! {
     unreachable!("shouldnt get here !!");
 }
 
+fn request_group_exit(proc: &Arc<Process>, reason: Reason) -> Result<(), ()> {
+    let mut stopped_threads = {
+        let mut sig = proc.signals.lock();
+        match sig.group_exit {
+            None => sig.group_exit = Some(reason),
+
+            Some(Reason::SIBLINGS) if reason != Reason::SIBLINGS => {
+                sig.group_exit = Some(reason);
+            }
+
+            _ => return Err(()),
+        }
+
+        core::mem::take(&mut sig.stop_queue)
+    };
+
+    while let Some(thread) = stopped_threads.pop() {
+        wake_thread(thread);
+    }
+
+    return Ok(());
+}
+
 pub fn kill_remaining_threads() -> Result<(), ()> {
     let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
-
-    // put a death warrant on this process
-    if current_proc.death_warrant.swap(true, Ordering::AcqRel) {
-        return Err(()); // this means we already are wanted for dead and should die
-    }
+    request_group_exit(&current_proc, Reason::SIBLINGS)?;
 
     loop {
         if current_proc.threads.lock().len() <= 1 { break; }
-
         scheduler::yield_task();
     }
 
-    current_proc.death_warrant.store(false, Ordering::Release);
+    let mut sig = current_proc.signals.lock();
+    if Some(Reason::SIBLINGS) != sig.group_exit {
+        return Err(());
+    }
 
+    sig.group_exit.take();
     Ok(())
 }
 
 pub fn exit_process(code: i32) -> ! {
-
-    let _ = kill_remaining_threads();   // because either way we're gonna die
+    let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+    let _ = request_group_exit(&current_proc, Reason::EXIT(code as u8));   // because either way we're gonna die
 
     exit_thread(code);
 }
@@ -735,13 +804,56 @@ pub extern "C" fn TASK_create_init_process() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn TASK_before_usermode(_frame: *mut crate::TrapFrame) {
+pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
     unsafe { crate::enable_interrupts(); }
 
-    let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+    enum PendingAction {
+        None,
+        Exit,
+        Stop,
+        Signal(usize),
+    }
+    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
 
-    if current_proc.death_warrant.load(Ordering::Acquire) {
-        exit_thread(0)
+    loop {
+        let action = {
+            let mut sig = current_thread.process.signals.lock();
+
+            if sig.group_exit.is_some() {
+                PendingAction::Exit
+            } else if sig.stopped {
+                sig.stop_queue.push(current_thread.clone());
+                current_thread.set_state(ThreadState::SLEEPING);
+                PendingAction::Stop
+            } else {
+                let blocked = current_thread.blocked_signals.load(Ordering::Acquire);
+                let thread_pending = current_thread.pending_signals.load(Ordering::Acquire) & !blocked;
+                let shared_pending = sig.shared_pending & !blocked;
+
+                if thread_pending != 0 {
+                    let signum = (63 - thread_pending.leading_zeros()) as usize;
+                    current_thread.pending_signals.fetch_and(!(1 << signum), Ordering::AcqRel);
+                    PendingAction::Signal(signum)
+                } else if shared_pending != 0 {
+                    let signum = (63 - shared_pending.leading_zeros()) as usize;
+                    sig.shared_pending &= !(1 << signum);
+                    PendingAction::Signal(signum)
+                } else {
+                    PendingAction::None
+                }
+            }
+        };
+
+        // 2. Exécution des actions hors de tout verrou
+        match action {
+            PendingAction::None => break,
+            PendingAction::Exit => exit_thread(0),
+            PendingAction::Stop => scheduler::yield_task(),
+            PendingAction::Signal(signum) => {
+                let frame = unsafe { &*frame };
+                signal::handle_signals(frame, signum);
+            }
+        }
     }
 
     unsafe { crate::disable_interrupts(); }

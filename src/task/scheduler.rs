@@ -216,16 +216,20 @@ fn finish_context_switch() -> Arc<Thread> {
 }
 
 pub fn thread_start() -> ! {
-    let current_thread = CriticalGuard::with(finish_context_switch);
+
+    let (entry_point, user_frame) = {
+        let current_thread = CriticalGuard::with(finish_context_switch);
+        (current_thread.entry_point, current_thread.user_frame)
+    };
 
     unsafe { enable_interrupts(); }
 
-    if let Some(user_frame) = current_thread.user_frame {
+    if let Some(user_frame) = user_frame {
         unsafe {
             super::switch_to_usermode(core::ptr::from_ref(&user_frame));
         }
     } else {
-        let VirtAddr(entry_point_ptr) = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().entry_point);
+        let VirtAddr(entry_point_ptr) = entry_point;
         let entry_point: fn() = unsafe {
             core::mem::transmute(entry_point_ptr)
         };

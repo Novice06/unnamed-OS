@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_exit_group, sys_fork, sys_set_tid_address, sys_wait4}}, task::{self, TaskError}, vfs::VfsError};
+use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_fork, sys_set_tid_address, sys_wait4}}, task::{self, TaskError}, vfs::VfsError};
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -728,5 +728,5 @@ fn set_tid_address(frame: &mut TrapFrame) {
 }
 
 fn exit_group(frame: &mut TrapFrame) {
-    sys_exit_group(frame.rdi as i32);
+    crate::task::exit_process(frame.rdi as i32);
 }

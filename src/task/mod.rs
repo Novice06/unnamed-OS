@@ -249,6 +249,7 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.addr_space.try_lock().expect("impossible !!").clean();
         PHYSICAL_MEMORY_ALLOCATOR.lock().free_page(self.cr3);
+        // crate::info!("process id: {} is dying !!", self.pid);
     }
 }
 
@@ -450,7 +451,7 @@ impl Thread {
 impl Drop for Thread {
     fn drop(&mut self) {
         crate::mm::paging::vmalloc::VMALLOC.free_blocks(self.kernel_stack, Self::KERNEL_STACK_PAGES);
-        // println!("thread id: {} is dying !!", self.tid);
+        // crate::info!("thread id: {} is dying !!", self.tid);
     }
 }
 
@@ -599,9 +600,10 @@ pub fn wait_process(id: PID) -> Result<(PID, u32), WaitError> {
 }
 
 pub fn exit_thread(code: i32) -> ! {
-    {
-        let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().cloned().unwrap());
 
+    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().cloned().unwrap());
+
+    {
         let zero_thread_left = {
             let mut this_process_threads = current_thread.process.threads.lock();
             this_process_threads.retain(|weak_thread| {
@@ -645,14 +647,20 @@ pub fn exit_thread(code: i32) -> ! {
                 (code as u32, 0, 0)
             };
 
+            // crate::info!("process count: {}, id: {}", Arc::strong_count(&current_thread.process), current_thread.process.pid);
+
             let status = ((code & 0xff) << 8) | signum as u32 & 0x7f | core << 7;
             this_process.status.store(status, Ordering::Relaxed);
             this_process.set_state(ProcessState::ZOMBIE);
         }
 
         TASK_MANAGER.remove_thread(current_thread.tid);
-        current_thread.set_state(ThreadState::DEAD);
     }
+
+    CriticalGuard::with(move || {
+        current_thread.set_state(ThreadState::DEAD);
+        drop(current_thread);
+    });
 
     scheduler::yield_task();
 
@@ -707,8 +715,10 @@ pub fn kill_remaining_threads() -> Result<(), ()> {
 }
 
 pub fn exit_process(code: i32) -> ! {
-    let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
-    let _ = request_group_exit(&current_proc, Reason::EXIT(code as u8));   // because either way we're gonna die
+    {
+        let current_proc = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+        let _ = request_group_exit(&current_proc, Reason::EXIT(code as u8));   // because either way we're gonna die
+    }
 
     exit_thread(code);
 }
@@ -825,10 +835,10 @@ pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
         Stop,
         Signal(usize),
     }
-    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
 
     loop {
         let action = {
+            let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
             let mut sig = current_thread.process.signals.lock();
 
             if sig.group_exit.is_some() {
@@ -855,7 +865,6 @@ pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
             }
         };
 
-        // 2. Exécution des actions hors de tout verrou
         match action {
             PendingAction::None => break,
             PendingAction::Exit => exit_thread(0),

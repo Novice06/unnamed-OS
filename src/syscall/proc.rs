@@ -1,6 +1,6 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{self, WaitError, exit_process, scheduler::yield_task, wait_anychildproc, wait_process}, vfs};
+use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{self, WaitError, scheduler::yield_task, wait_anychildproc, wait_process}, vfs};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -102,10 +102,6 @@ pub fn sys_set_tid_address(_addr: VirtAddr) -> Result<usize, Errno>{
     )
 }
 
-pub fn sys_exit_group(code: i32) -> ! {
-    exit_process(code);
-}
-
 pub fn sys_fork(frame: &crate::TrapFrame) -> Result<usize, Errno> {
     let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
     let child_pid = crate::task::alloc_pid();
@@ -140,7 +136,7 @@ pub fn sys_fork(frame: &crate::TrapFrame) -> Result<usize, Errno> {
     Ok(child_pid)
 }
 
-fn build_new_stack(path: &str, VirtAddr(stack_top): VirtAddr, elf: vfs::elf::LoadedElf, argv: Vec<String>, envp: Vec<String>) -> u64 {
+fn build_new_stack(path: String, VirtAddr(stack_top): VirtAddr, elf: vfs::elf::LoadedElf, argv: Vec<String>, envp: Vec<String>) -> u64 {
     let mut rsp = stack_top;
 
     let mut argv_ptrs = Vec::new();
@@ -280,52 +276,53 @@ fn build_new_stack(path: &str, VirtAddr(stack_top): VirtAddr, elf: vfs::elf::Loa
 }
 
 pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<(), Errno> {
-    let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
+    {
+        let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
 
-    let (entry_point, stack_top) = {
-        let file = vfs::resolve(&path, Some(current_process.current_dir.clone()))?;
-        if file.vtype() != vfs::VnodeType::VREG { return Err(Errno::EACCES); }
+        let (entry_point, stack_top) = {
+            let file = vfs::resolve(&path, Some(current_process.current_dir.clone()))?;
+            if file.vtype() != vfs::VnodeType::VREG { return Err(Errno::EACCES); }
 
-        // temporary address space in case the elf loader fail
-        let tmp_cr3 = {
-            let frame = mm::physical::PHYSICAL_MEMORY_ALLOCATOR.lock().alloc_page().ok_or(Errno::ENOMEM)?;
-            Condom::put(frame, |frame| mm::physical::PHYSICAL_MEMORY_ALLOCATOR.lock().free_page(frame))
-        };
-        let mut tmp_addr_space = {
-            let virt = tmp_cr3.0 + mm::get_hhdm();
-            unsafe {
-                core::slice::from_raw_parts_mut(virt as *mut u8, 0x1000).fill(0);
+            // temporary address space in case the elf loader fail
+            let tmp_cr3 = {
+                let frame = mm::physical::PHYSICAL_MEMORY_ALLOCATOR.lock().alloc_page().ok_or(Errno::ENOMEM)?;
+                Condom::put(frame, |frame| mm::physical::PHYSICAL_MEMORY_ALLOCATOR.lock().free_page(frame))
+            };
+            let mut tmp_addr_space = {
+                let virt = tmp_cr3.0 + mm::get_hhdm();
+                unsafe {
+                    core::slice::from_raw_parts_mut(virt as *mut u8, 0x1000).fill(0);
+                }
+                let addr_space = AddressSpace::new(VirtAddr(virt));
+                Condom::put(addr_space, |mut space| space.clean())
+            };
+
+            let elf = match vfs::elf::load_in(&mut tmp_addr_space, file) {
+                Ok(entry) => entry,
+                Err(vfs::elf::ElfError::ReadError(v)) => return Err(Errno::from(v)),
+                Err(_) => return Err(Errno::ENOEXEC),
+            };
+
+            let stack_area = {
+                let start = VirtAddr(0x7FFFFFFF7000);
+                VirtualArea::new(start, 8, virtual_area::VM_WRITE).ok_or(Errno::ENOEXEC)?
+            };
+            tmp_addr_space.insert(stack_area).ok_or(Errno::ENOEXEC)?;
+
+            if let Err(_) = task::kill_remaining_threads() {
+                return Err(Errno::EINTR);   // this means we are already expected to die
             }
-            let addr_space = AddressSpace::new(VirtAddr(virt));
-            Condom::put(addr_space, |mut space| space.clean())
+
+            current_process.close_cloexec_res();
+            AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.lock());
+
+            let stack_top = build_new_stack(path, stack_area.end(), elf, argv, envp);
+            (elf.entry, VirtAddr(stack_top))
         };
 
-        let elf = match vfs::elf::load_in(&mut tmp_addr_space, file) {
-            Ok(entry) => entry,
-            Err(vfs::elf::ElfError::ReadError(v)) => return Err(Errno::from(v)),
-            Err(_) => return Err(Errno::ENOEXEC),
-        };
+        let frame = crate::TrapFrame::user_frame(stack_top, entry_point);
+        crate::task::spawn_user_thread(frame, current_process);
+    }
 
-        let stack_area = {
-            let start = VirtAddr(0x7FFFFFFF7000);
-            VirtualArea::new(start, 8, virtual_area::VM_WRITE).ok_or(Errno::ENOEXEC)?
-        };
-        tmp_addr_space.insert(stack_area).ok_or(Errno::ENOEXEC)?;
-
-        if let Err(_) = task::kill_remaining_threads() {
-            return Err(Errno::EINTR);   // this means we are already expected to die
-        }
-
-        current_process.close_cloexec_res();
-        AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.lock());
-
-        let stack_top = build_new_stack(&path, stack_area.end(), elf, argv, envp);
-        (elf.entry, VirtAddr(stack_top))
-    };
-
-    let frame = crate::TrapFrame::user_frame(stack_top, entry_point);
-    crate::task::spawn_user_thread(frame, current_process);
-
-    drop(path);
     crate::task::exit_thread(0);
 }

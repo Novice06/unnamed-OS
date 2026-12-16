@@ -1,3 +1,5 @@
+use core::sync::atomic::Ordering;
+
 use alloc::{collections::VecDeque, sync::Arc};
 
 use crate::{CpuInfo, ISR_registerNewHandler, enable_interrupts, lock::{crit_sec::CriticalGuard, spinlock::SpinLockIrqSave}, mm::{PhyAddr, VirtAddr}, task::{TASK_MANAGER, Thread, ThreadState::{self, READY}, context_switch}};
@@ -35,6 +37,101 @@ pub fn wake_thread(thread: Arc<Thread>) {
             },
             _ => return,
         }
+    }
+}
+
+pub fn wake_interruptible(thread: Arc<Thread>) {
+    loop {
+        match thread.get_state() {
+            ThreadState::WaitingInterruptible => {
+                if thread.test_and_set_state(ThreadState::WaitingInterruptible, ThreadState::READY) != ThreadState::WaitingInterruptible {
+                    continue;
+                }
+
+                RUNQUEUE.lock().push_back(thread);
+                return;
+            },
+            ThreadState::SleepingInterruptible => {
+                if thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::RUNNING) != ThreadState::SleepingInterruptible {
+                    continue;
+                }
+
+                return;
+            },
+            _ => return,
+        }
+    }
+}
+
+pub struct InterruptibleQueue {
+    waiters: SpinLockIrqSave<VecDeque<Arc<Thread>>>,
+}
+
+impl InterruptibleQueue {
+    pub const fn new() -> Self {
+        Self {
+            waiters: SpinLockIrqSave::new(VecDeque::new()),
+        }
+    }
+
+    pub fn wake_one(&self) {
+        let thread = { self.waiters.lock().pop_front() };
+        if let Some(t) = thread {
+            wake_interruptible(t);
+        }
+    }
+
+    pub fn wake_all(&self) {
+        let mut waiters = self.waiters.lock();
+        while let Some(t) = waiters.pop_front() {
+            wake_interruptible(t);
+        }
+    }
+
+    pub fn prepare_to_wait(&self) {
+        CriticalGuard::with(|| {
+            let thread = CpuInfo::get_current().current_thread.as_ref().unwrap().clone();
+            thread.set_state(ThreadState::SleepingInterruptible);
+
+            if Self::has_pending_interrupt(&thread) {
+                thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::RUNNING);
+                return;
+            }
+
+            let mut waiters = self.waiters.lock();
+            waiters.push_back(thread);
+        });
+    }
+
+    pub fn wait(&self) -> Result<(), ()> {
+        let thread = CriticalGuard::with(|| {
+            CpuInfo::get_current().current_thread.as_ref().unwrap().clone()
+        });
+
+        yield_task();
+
+        {   // whatever happened we need to remove ourselve from the queue if we're in it
+            let mut waiters = self.waiters.lock();
+            waiters.retain(|t| !Arc::ptr_eq(t, &thread));
+        }
+
+        if Self::has_pending_interrupt(&thread)  {
+            return Err(());
+        }
+
+        Ok(())
+    }
+
+    fn has_pending_interrupt(thread: &Arc<Thread>) -> bool {
+        let sig = thread.process.signals.lock();
+        let blocked = thread.blocked_signals.load(Ordering::Acquire);
+        let thread_pending = thread.pending_signals.load(Ordering::Acquire) & !blocked;
+        let shared_pending = sig.shared_pending & !blocked;
+
+        sig.group_exit.is_some()
+            || sig.stopped
+            || thread_pending != 0
+            || shared_pending != 0
     }
 }
 
@@ -96,6 +193,13 @@ fn finish_context_switch() -> Arc<Thread> {
                     RUNQUEUE.lock().push_back(previous_thread);
                 }
             },
+
+            ThreadState::SleepingInterruptible => {
+                if previous_thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::WaitingInterruptible) != ThreadState::SleepingInterruptible {
+                    previous_thread.set_state(READY);
+                    RUNQUEUE.lock().push_back(previous_thread);
+                }
+            }
 
             _ => (),
         }

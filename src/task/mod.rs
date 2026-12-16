@@ -53,12 +53,11 @@ struct Signal {
     shared_pending: u64,
     group_exit: Option<Reason>,
     stopped: bool,
-    stop_queue: Vec<Arc<Thread>>
 }
 
 impl Signal {
     const fn new() -> Self {
-        Self { shared_pending: 0, group_exit: None, stopped: false, stop_queue: Vec::new() }
+        Self { shared_pending: 0, group_exit: None, stopped: false }
     }
 }
 
@@ -273,6 +272,8 @@ pub enum ThreadState {
     READY,
     SLEEPING,
     WAITING,
+    SleepingInterruptible,
+    WaitingInterruptible,
     DEAD,
 }
 
@@ -284,6 +285,8 @@ impl ThreadState {
         const SLEEPING: u8 = ThreadState::SLEEPING as u8;
         const WAITING: u8 = ThreadState::WAITING as u8;
         const DEAD: u8 = ThreadState::DEAD as u8;
+        const SLEEPING_INTERRUPTIBLE: u8 = ThreadState::SleepingInterruptible as u8;
+        const WAITING_INTERRUPTIBLE: u8 = ThreadState::WaitingInterruptible as u8;
         match state {
             NEW         => ThreadState::NEW,
             RUNNING     => ThreadState::RUNNING,
@@ -291,6 +294,8 @@ impl ThreadState {
             DEAD        => ThreadState::DEAD,
             SLEEPING    => ThreadState::SLEEPING,
             WAITING     => ThreadState::WAITING,
+            SLEEPING_INTERRUPTIBLE => ThreadState::SleepingInterruptible,
+            WAITING_INTERRUPTIBLE => ThreadState::WaitingInterruptible,
             _ => unreachable!("unknown thread state")
         }
     }
@@ -655,7 +660,7 @@ pub fn exit_thread(code: i32) -> ! {
 }
 
 fn request_group_exit(proc: &Arc<Process>, reason: Reason) -> Result<(), ()> {
-    let mut stopped_threads = {
+    {
         let mut sig = proc.signals.lock();
         match sig.group_exit {
             None => sig.group_exit = Some(reason),
@@ -666,12 +671,18 @@ fn request_group_exit(proc: &Arc<Process>, reason: Reason) -> Result<(), ()> {
 
             _ => return Err(()),
         }
-
-        core::mem::take(&mut sig.stop_queue)
     };
 
-    while let Some(thread) = stopped_threads.pop() {
-        wake_thread(thread);
+    let threads: Vec<_> = {
+        proc.threads
+            .lock()
+            .iter()
+            .filter_map(|thread| thread.upgrade())
+            .collect()
+    };
+
+    for thread in threads {
+        scheduler::wake_interruptible(thread);
     }
 
     return Ok(());
@@ -807,6 +818,7 @@ pub extern "C" fn TASK_create_init_process() {
 pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
     unsafe { crate::enable_interrupts(); }
 
+    #[derive(Debug, PartialEq)]
     enum PendingAction {
         None,
         Exit,
@@ -822,8 +834,7 @@ pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
             if sig.group_exit.is_some() {
                 PendingAction::Exit
             } else if sig.stopped {
-                sig.stop_queue.push(current_thread.clone());
-                current_thread.set_state(ThreadState::SLEEPING);
+                current_thread.set_state(ThreadState::SleepingInterruptible);
                 PendingAction::Stop
             } else {
                 let blocked = current_thread.blocked_signals.load(Ordering::Acquire);
@@ -851,7 +862,7 @@ pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
             PendingAction::Stop => scheduler::yield_task(),
             PendingAction::Signal(signum) => {
                 let frame = unsafe { &*frame };
-                signal::handle_signals(frame, signum);
+                signal::handle_signal(frame, signum);
             }
         }
     }

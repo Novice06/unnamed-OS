@@ -104,6 +104,7 @@ impl From<VfsError> for Errno {
             VfsError::Busy => Errno::EBUSY,
             VfsError::NotSupported => Errno::ENOSYS,
             VfsError::BrokenPipe => Errno::EPIPE,
+            VfsError::OperationInterrupted => Errno::EINTR,
         }
     }
 }

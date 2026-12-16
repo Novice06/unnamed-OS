@@ -1,19 +1,18 @@
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc};
 
-use crate::{ipc::IpcError, lock::{crit_sec::CriticalGuard, mutex::Mutex}, smp::CpuInfo, task::{Thread, ThreadState, scheduler}, vfs::{self, VfsError, Vnode}};
+use crate::{ipc::IpcError, lock::{crit_sec::CriticalGuard, mutex::Mutex}, task::{self, scheduler}, vfs::{self, VfsError, Vnode}};
 
 struct Pipe {
     buffer: VecDeque<u8>,
 
     reader_is_open: bool,
     writer_is_open: bool,
-
-    waiting_readers: Vec<Arc<Thread>>,
-    waiting_writers: Vec<Arc<Thread>>,
 }
 
 struct PipeConnector {
-    pipe: Mutex<Pipe>
+    pipe: Mutex<Pipe>,
+    waiting_readers: scheduler::InterruptibleQueue,
+    waiting_writers: scheduler::InterruptibleQueue,
 }
 
 impl PipeConnector {
@@ -26,10 +25,10 @@ impl PipeConnector {
                     buffer: VecDeque::with_capacity(Self::MAX_PIPE_SIZE),
                     reader_is_open: true,
                     writer_is_open: true,
-                    waiting_readers: Vec::new(),
-                    waiting_writers: Vec::new()
                 }
-            )
+            ),
+            waiting_readers: scheduler::InterruptibleQueue::new(),
+            waiting_writers: scheduler::InterruptibleQueue::new(),
         }
     }
 
@@ -55,22 +54,18 @@ impl PipeConnector {
                 pipe.buffer.drain(..len);
             }
             else if pipe.writer_is_open {
-                let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
-                pipe.waiting_readers.push(current_thread.clone());
-
                 CriticalGuard::with(move || {
-                    current_thread.set_state(ThreadState::SLEEPING);
+                    self.waiting_readers.prepare_to_wait();
                     drop(pipe);
                 });
 
-                scheduler::yield_task();
+                if self.waiting_readers.wait().is_err() {
+                    return Err(IpcError::OperationInterrupted);
+                }
                 continue;
             }
             
-            while let Some(writer) = pipe.waiting_writers.pop() {
-                scheduler::wake_thread(writer);
-            }
-
+            self.waiting_writers.wake_all();
             return Ok(len);
         }
     }
@@ -82,6 +77,7 @@ impl PipeConnector {
             let mut pipe = self.pipe.lock();
 
             if !pipe.reader_is_open {
+                task::signal::raise_signal(13); // sigpipe
                 return Err(IpcError::BrokenPipe);
             }
 
@@ -91,22 +87,18 @@ impl PipeConnector {
             if len >= minimum {
                 pipe.buffer.extend(buffer[..len].iter());
 
-                while let Some(reader) = pipe.waiting_readers.pop() {
-                    scheduler::wake_thread(reader);
-                }
-
+                self.waiting_readers.wake_all();
                 return Ok(len);
             }
-            
-            let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
-            pipe.waiting_writers.push(current_thread.clone());
 
             CriticalGuard::with(move || {
-                current_thread.set_state(ThreadState::SLEEPING);
+                self.waiting_writers.prepare_to_wait();
                 drop(pipe);
             });
 
-            scheduler::yield_task();
+            if self.waiting_writers.wait().is_err() {
+                return Err(IpcError::OperationInterrupted);
+            }
         }
     }
 }
@@ -120,9 +112,7 @@ impl Drop for PipeReader {
         let mut pipe = self.connector.pipe.lock();
         pipe.reader_is_open = false;
 
-        while let Some(writer) = pipe.waiting_writers.pop() {
-            scheduler::wake_thread(writer);
-        }
+        self.connector.waiting_writers.wake_all();
     }
 }
 
@@ -130,7 +120,8 @@ impl Vnode for PipeReader {
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> Result<usize, crate::vfs::VfsError> {
         self.connector.read(buffer).map_err(|e| {
             match e {
-                IpcError::BrokenPipe => VfsError::BrokenPipe
+                IpcError::BrokenPipe => VfsError::BrokenPipe,
+                IpcError::OperationInterrupted => VfsError::OperationInterrupted,
             }
         })
     }
@@ -169,9 +160,7 @@ impl Drop for PipeWriter {
         let mut pipe = self.connector.pipe.lock();
         pipe.writer_is_open = false;
 
-        while let Some(reader) = pipe.waiting_readers.pop() {
-            scheduler::wake_thread(reader);
-        }
+        self.connector.waiting_readers.wake_all();
     }
 }
 
@@ -183,7 +172,8 @@ impl Vnode for PipeWriter {
     fn write(&self, _offset: u64, buffer: &[u8]) -> Result<usize, crate::vfs::VfsError> {
         self.connector.write(buffer).map_err(|e| {
             match e {
-                IpcError::BrokenPipe => VfsError::BrokenPipe
+                IpcError::BrokenPipe => VfsError::BrokenPipe,
+                IpcError::OperationInterrupted => VfsError::OperationInterrupted,
             }
         })
     }

@@ -18,7 +18,8 @@ pub enum VfsError {
     InvalidName,
     Busy,
     NotSupported,
-    BrokenPipe
+    BrokenPipe,
+    OperationInterrupted,
 }
  
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

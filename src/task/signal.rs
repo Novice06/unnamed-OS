@@ -1,8 +1,8 @@
 use core::sync::atomic::Ordering;
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
-use crate::{lock::crit_sec::CriticalGuard, smp::CpuInfo, task::{Process, scheduler::wake_thread}};
+use crate::{lock::crit_sec::CriticalGuard, smp::CpuInfo, task::{Process, scheduler}};
 
 #[repr(usize)]
 #[derive(Clone, Copy)]
@@ -63,38 +63,33 @@ pub fn send_signal(proc: &Arc<Process>, signum: usize) {
     }
 
     if signum == 18 { // cont
-        let mut stopped_threads = {
-            let mut  sig = proc.signals.lock();
-            sig.stopped = false;
-            core::mem::take(&mut sig.stop_queue)
+        proc.signals.lock().stopped = false;
+        
+        let threads: Vec<_> = {
+            proc.threads
+                .lock()
+                .iter()
+                .filter_map(|thread| thread.upgrade())
+                .collect()
         };
 
-        while let Some(thread) = stopped_threads.pop() {
-            wake_thread(thread);
+        for thread in threads {
+            scheduler::wake_interruptible(thread);
         }
 
         return;
     }
 
     let chosen_thread = {
-        let threads = proc.threads.lock();
-        let chosen_thread = threads.iter().find(|weak_thread| {
-            let Some(thread) = weak_thread.upgrade() else {
-                return false;
-            };
+        let threads: Vec<_> = {
+            proc.threads
+                .lock()
+                .iter()
+                .filter_map(|thread| thread.upgrade())
+                .collect()
+        };
 
-            if (thread.blocked_signals.load(Ordering::Acquire) & (1 << signum)) != 0  {
-                return false;
-            };
-
-            return true;
-        });
-
-        if let Some(weak_thread) = chosen_thread {
-            weak_thread.upgrade()
-        } else {
-            None
-        }
+        threads.into_iter().filter(|t| (t.blocked_signals.load(Ordering::Acquire) & (1 << signum)) == 0).next()
     };
 
     let Some(chosen_thread) = chosen_thread else {
@@ -103,6 +98,7 @@ pub fn send_signal(proc: &Arc<Process>, signum: usize) {
     };
 
     chosen_thread.pending_signals.fetch_or(1 << signum, Ordering::AcqRel);
+    scheduler::wake_interruptible(chosen_thread);
 }
 
 pub fn raise_signal(signum: usize) {
@@ -121,23 +117,25 @@ pub fn raise_signal(signum: usize) {
     }
 
     if signum == 18 {
-        let mut stopped_threads = {
-            let mut  sig = current_thread.process.signals.lock();
-            sig.stopped = false;
-            core::mem::take(&mut sig.stop_queue)
+        let threads: Vec<_> = {
+            current_thread.process.threads
+                .lock()
+                .iter()
+                .filter_map(|thread| thread.upgrade())
+                .collect()
         };
 
-        while let Some(thread) = stopped_threads.pop() {
-            wake_thread(thread);
+        for thread in threads {
+            scheduler::wake_interruptible(thread);
         }
-        
+
         return;
     }
 
     current_thread.pending_signals.fetch_or(1 << signum, Ordering::AcqRel);
 }
 
-pub fn handle_signals(_frame: &crate::TrapFrame, signum: usize) {
+pub fn handle_signal(_frame: &crate::TrapFrame, signum: usize) {
 
     // in TASK_before_usermode...
 

@@ -47,7 +47,7 @@ impl<T> Mutex<T> {
         if self.lock.swap(true, Ordering::Acquire) {
             wait_queue.push_back(CriticalGuard::with(|| {
                 let current_thread = CpuInfo::get_current().current_thread.as_ref().cloned().unwrap();
-                current_thread.set_state(ThreadState::SLEEPING);
+                current_thread.set_state(ThreadState::Sleeping);
 
                 current_thread
             }));

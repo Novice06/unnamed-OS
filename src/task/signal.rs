@@ -53,7 +53,7 @@ pub fn send_signal(proc: &Arc<Process>, signum: usize) {
     if signum > 31 { return; }
 
     if signum == 9 {    // kill
-        let _ = super::request_group_exit(proc, super::Reason::SIGNAL(9, false));
+        let _ = super::manager::request_group_exit(proc, super::Reason::SIGNAL(9, false));
         return;
     }
 
@@ -107,7 +107,7 @@ pub fn raise_signal(signum: usize) {
     let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
 
     if signum == 9 {
-        let _ = super::request_group_exit(&current_thread.process, super::Reason::SIGNAL(9, false));
+        let _ = super::manager::request_group_exit(&current_thread.process, super::Reason::SIGNAL(9, false));
         return;
     }
 
@@ -145,10 +145,10 @@ pub fn handle_signal(_frame: &crate::TrapFrame, signum: usize) {
 
     match DEFAULT_SIGNAL_ACTION[signum] {
         DefaultSignalAction::Term => {
-            let _ = super::request_group_exit(&current_thread.process, super::Reason::SIGNAL(signum, false));
+            let _ = super::manager::request_group_exit(&current_thread.process, super::Reason::SIGNAL(signum, false));
         },
         DefaultSignalAction::Core => {
-            let _ = super::request_group_exit(&current_thread.process, super::Reason::SIGNAL(signum, true));
+            let _ = super::manager::request_group_exit(&current_thread.process, super::Reason::SIGNAL(signum, true));
         },
         DefaultSignalAction::Stop => current_thread.process.signals.lock().stopped = true,
 

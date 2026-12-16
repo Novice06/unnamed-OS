@@ -550,7 +550,7 @@ fn kill(frame: &mut TrapFrame) {
         return_errno!(frame, Errno::EINVAL)
     }
 
-    let Some(proc) = task::TASK_MANAGER.get_process(pid) else {
+    let Some(proc) = task::manager::TASK_MANAGER.get_process(pid) else {
         return_errno!(frame, Errno::ESRCH)
     };
 
@@ -728,5 +728,5 @@ fn set_tid_address(frame: &mut TrapFrame) {
 }
 
 fn exit_group(frame: &mut TrapFrame) {
-    crate::task::exit_process(frame.rdi as i32);
+    crate::task::manager::exit_process(frame.rdi as i32);
 }

@@ -1,6 +1,6 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{self, WaitError, scheduler::yield_task, wait_anychildproc, wait_process}, vfs};
+use crate::{lock::{Condom, crit_sec::CriticalGuard}, mm::{self, VirtAddr, virtual_area::{self, AddressSpace, VirtualArea}}, smp::CpuInfo, syscall::Errno, task::{self, manager::{WaitError, wait_anychildproc, wait_process}, scheduler::yield_task}, vfs};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -104,9 +104,9 @@ pub fn sys_set_tid_address(_addr: VirtAddr) -> Result<usize, Errno>{
 
 pub fn sys_fork(frame: &crate::TrapFrame) -> Result<usize, Errno> {
     let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
-    let child_pid = crate::task::alloc_pid();
+    let child_pid = crate::task::manager::alloc_pid();
 
-    let child_proc = crate::task::TASK_MANAGER.add_process(
+    let child_proc = crate::task::manager::TASK_MANAGER.add_process(
         current_thread.process.give_birth(child_pid)?, 
         child_pid
     );
@@ -119,9 +119,9 @@ pub fn sys_fork(frame: &crate::TrapFrame) -> Result<usize, Errno> {
     };
     
     let thread_of_child = {
-        let tid = crate::task::alloc_tid();
+        let tid = crate::task::manager::alloc_tid();
 
-        crate::task::TASK_MANAGER.add_thread(
+        crate::task::manager::TASK_MANAGER.add_thread(
             current_thread.derive_in(child_proc.clone(), VirtAddr(0), Some(new_frame), tid)?,
             tid
         )
@@ -309,7 +309,7 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
             };
             tmp_addr_space.insert(stack_area).ok_or(Errno::ENOEXEC)?;
 
-            if let Err(_) = task::kill_remaining_threads() {
+            if let Err(_) = task::manager::kill_remaining_threads() {
                 return Err(Errno::EINTR);   // this means we are already expected to die
             }
 
@@ -321,8 +321,8 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
         };
 
         let frame = crate::TrapFrame::user_frame(stack_top, entry_point);
-        crate::task::spawn_user_thread(frame, current_process);
+        crate::task::manager::spawn_user_thread(frame, current_process);
     }
 
-    crate::task::exit_thread(0);
+    crate::task::manager::exit_thread(0);
 }

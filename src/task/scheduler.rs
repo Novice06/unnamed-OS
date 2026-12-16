@@ -2,14 +2,14 @@ use core::sync::atomic::Ordering;
 
 use alloc::{collections::VecDeque, sync::Arc};
 
-use crate::{CpuInfo, ISR_registerNewHandler, enable_interrupts, lock::{crit_sec::CriticalGuard, spinlock::SpinLockIrqSave}, mm::{PhyAddr, VirtAddr}, task::{TASK_MANAGER, Thread, ThreadState::{self, READY}, context_switch}};
+use crate::{CpuInfo, ISR_registerNewHandler, enable_interrupts, lock::{crit_sec::CriticalGuard, spinlock::SpinLockIrqSave}, mm::{PhyAddr, VirtAddr}, task::{manager::TASK_MANAGER, Thread, ThreadState::self, context_switch}};
 
 
 static RUNQUEUE: SpinLockIrqSave<VecDeque<Arc<Thread>>> = SpinLockIrqSave::new(VecDeque::new());
 
 /// shedule a new thread only use this function to schedule a new thread
 pub fn schedule_thread(thread: Arc<Thread>) -> Result<(), Arc<Thread>> {
-    if thread.test_and_set_state(ThreadState::NEW, ThreadState::READY) != ThreadState::NEW {
+    if thread.test_and_set_state(ThreadState::New, ThreadState::Ready) != ThreadState::New {
         return Err(thread);
     }
 
@@ -20,16 +20,16 @@ pub fn schedule_thread(thread: Arc<Thread>) -> Result<(), Arc<Thread>> {
 pub fn wake_thread(thread: Arc<Thread>) {
     loop {
         match thread.get_state() {
-            ThreadState::WAITING => {
-                if thread.test_and_set_state(ThreadState::WAITING, ThreadState::READY) != ThreadState::WAITING {
+            ThreadState::Waiting => {
+                if thread.test_and_set_state(ThreadState::Waiting, ThreadState::Ready) != ThreadState::Waiting {
                     continue;
                 }
 
                 RUNQUEUE.lock().push_back(thread);
                 return;
             },
-            ThreadState::SLEEPING => {
-                if thread.test_and_set_state(ThreadState::SLEEPING, ThreadState::RUNNING) != ThreadState::SLEEPING {
+            ThreadState::Sleeping => {
+                if thread.test_and_set_state(ThreadState::Sleeping, ThreadState::Running) != ThreadState::Sleeping {
                     continue;
                 }
 
@@ -44,7 +44,7 @@ pub fn wake_interruptible(thread: Arc<Thread>) {
     loop {
         match thread.get_state() {
             ThreadState::WaitingInterruptible => {
-                if thread.test_and_set_state(ThreadState::WaitingInterruptible, ThreadState::READY) != ThreadState::WaitingInterruptible {
+                if thread.test_and_set_state(ThreadState::WaitingInterruptible, ThreadState::Ready) != ThreadState::WaitingInterruptible {
                     continue;
                 }
 
@@ -52,7 +52,7 @@ pub fn wake_interruptible(thread: Arc<Thread>) {
                 return;
             },
             ThreadState::SleepingInterruptible => {
-                if thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::RUNNING) != ThreadState::SleepingInterruptible {
+                if thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::Running) != ThreadState::SleepingInterruptible {
                     continue;
                 }
 
@@ -94,7 +94,7 @@ impl InterruptibleQueue {
             thread.set_state(ThreadState::SleepingInterruptible);
 
             if Self::has_pending_interrupt(&thread) {
-                thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::RUNNING);
+                thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::Running);
                 return;
             }
 
@@ -143,7 +143,7 @@ pub fn yield_task() {
 
     let next_thread = if let Some(thread) = RUNQUEUE.lock().pop_front() {
         thread
-    } else if this_cpu.current_thread.as_ref().unwrap().get_state() != ThreadState::RUNNING {
+    } else if this_cpu.current_thread.as_ref().unwrap().get_state() != ThreadState::Running {
         this_cpu.idle_thread.as_ref().cloned().expect("no idle thread found")
     }
     else {
@@ -160,7 +160,7 @@ pub fn yield_task() {
 
     this_cpu.previous_thread = Some(previous_thread);
 
-    next_thread.set_state(ThreadState::RUNNING);
+    next_thread.set_state(ThreadState::Running);
     this_cpu.current_thread = Some(next_thread);
 
     unsafe {
@@ -180,23 +180,23 @@ fn finish_context_switch() -> Arc<Thread> {
     if !Arc::ptr_eq(&previous_thread, this_cpu.idle_thread.as_ref().unwrap()) {
 
         match previous_thread.get_state() {
-            ThreadState::RUNNING => {
-                previous_thread.set_state(READY);
+            ThreadState::Running => {
+                previous_thread.set_state(ThreadState::Ready);
                 RUNQUEUE.lock().push_back(previous_thread);
             },
 
-            ThreadState::DEAD => TASK_MANAGER.reap_thread(previous_thread),
+            ThreadState::Dead => TASK_MANAGER.reap_thread(previous_thread),
 
-            ThreadState::SLEEPING => {
-                if previous_thread.test_and_set_state(ThreadState::SLEEPING, ThreadState::WAITING) != ThreadState::SLEEPING {
-                    previous_thread.set_state(READY);
+            ThreadState::Sleeping => {
+                if previous_thread.test_and_set_state(ThreadState::Sleeping, ThreadState::Waiting) != ThreadState::Sleeping {
+                    previous_thread.set_state(ThreadState::Ready);
                     RUNQUEUE.lock().push_back(previous_thread);
                 }
             },
 
             ThreadState::SleepingInterruptible => {
                 if previous_thread.test_and_set_state(ThreadState::SleepingInterruptible, ThreadState::WaitingInterruptible) != ThreadState::SleepingInterruptible {
-                    previous_thread.set_state(READY);
+                    previous_thread.set_state(ThreadState::Ready);
                     RUNQUEUE.lock().push_back(previous_thread);
                 }
             }
@@ -237,7 +237,7 @@ pub fn thread_start() -> ! {
         entry_point();
     }
 
-    super::exit_thread(-1);
+    super::manager::exit_thread(-1);
 }
 
 extern "C" fn preempt(_regs: *mut crate::TrapFrame) {

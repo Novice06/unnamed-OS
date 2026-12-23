@@ -47,12 +47,14 @@ static const struct limine_internal_module initrd = {
     .path = "initrd.cpio"
 };
 
+static struct limine_internal_module* modules[] = {&initrd};
+
 __attribute__((used, section(".limine_requests")))
 volatile struct limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST_ID,
     .revision = 0,
     .internal_module_count = 1,
-    .internal_modules = &initrd
+    .internal_modules = modules
 };
 
 __attribute__((used, section(".limine_requests_start")))

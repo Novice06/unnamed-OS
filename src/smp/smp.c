@@ -41,6 +41,18 @@ struct LapicIds LAPIC_IDS;
 
 volatile uint8_t CORE_BOOTED = 1;    // the boostrap processesor
 
+void init_cpu_struct(uint32_t lapic_id, uint32_t processor_id, uint64_t stack_top)
+{
+    struct Tss* tss = GDT_init_core();
+
+    CpuInfo *this_cpu = CPU_init(lapic_id, processor_id, stack_top, tss);
+
+    CPUS[this_cpu->lapic_id] = this_cpu;
+
+    // save this struct to GS.base
+    write_msr(IA32_GS_Base, (uint64_t)this_cpu);
+}
+
 void continue_boot_ap_core()
 {
     SYSCALL_init_core();
@@ -108,18 +120,6 @@ CpuInfo* current_cpu()
 CpuInfo* get_cpu(uint8_t lapic_id) 
 {
     return CPUS[lapic_id];
-}
-
-void init_cpu_struct(uint32_t lapic_id, uint32_t processor_id, uint64_t stack_top)
-{
-    struct Tss* tss = GDT_init_core();
-
-    CpuInfo *this_cpu = CPU_init(lapic_id, processor_id, stack_top, tss);
-
-    CPUS[this_cpu->lapic_id] = this_cpu;
-
-    // save this struct to GS.base
-    write_msr(IA32_GS_Base, this_cpu);
 }
 
 void init_smp()

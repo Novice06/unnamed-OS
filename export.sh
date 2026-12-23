@@ -1,1 +1,1 @@
-export PATH="$PATH:/home/novice/opt/cross-x86_64/bin"
+export PATH="$PATH:$HOME/opt/cross/bin"

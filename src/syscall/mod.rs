@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_fork, sys_set_tid_address, sys_wait4}}, task::{self, TaskError}, vfs::VfsError};
+use crate::{TrapFrame, lock::crit_sec::CriticalGuard, mm::{ VirtAddr, paging, virtual_area}, smp::CpuInfo, syscall::{fs::{sys_close, sys_openat, sys_pipe, sys_read, sys_write, sys_writev}, memory::sys_mmap, proc::{sys_arch_prctl, sys_execve, sys_fork, sys_set_tid_address, sys_wait4}}, task::{self, SigStack, TaskError}, vfs::VfsError};
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -125,6 +125,8 @@ extern "C" fn SYSCALL_dispatcher(frame: *mut TrapFrame) {
         &mut *frame
     };
 
+    frame.error = frame.rax; // this is where we save rax in case we need it
+
     if let Some(Some(sys)) = SYSCALL_TABLE.get(frame.rax as usize) {
         sys(frame);
     } else {
@@ -172,11 +174,14 @@ static SYSCALL_TABLE: [Option<SyscallFn>; NUM_SYSCALLS] = {
     table[9] = Some(mmap);
     table[62] = Some(kill);
     table[14] = Some(rt_sigprocmask);
+    table[13] = Some(rt_sigaction);
+    table[15] = Some(rt_sigreturn);
+    table[131] = Some(sigaltstack);
 
     table
 };
 
-fn access_ok(ptr: u64, len: u64) -> bool {
+pub fn access_ok(ptr: u64, len: u64) -> bool {
 
     if ptr < virtual_area::USER_SPACE_START {
         return false;
@@ -197,7 +202,7 @@ fn access_ok(ptr: u64, len: u64) -> bool {
     return true;
 }
 
-fn copy_from_user(dst: *mut u8, src_user: u64, len: usize) -> Result<(), Errno> {
+pub fn copy_from_user(dst: *mut u8, src_user: u64, len: usize) -> Result<(), Errno> {
 
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
     let addr_space = current_process.addr_space.lock();
@@ -231,7 +236,7 @@ fn copy_from_user(dst: *mut u8, src_user: u64, len: usize) -> Result<(), Errno> 
     return Ok(());
 }
 
-fn copy_to_user(dest_user: u64, src: *const u8, len: usize) -> Result<(), Errno> {
+pub fn copy_to_user(dest_user: u64, src: *const u8, len: usize) -> Result<(), Errno> {
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
     let addr_space = current_process.addr_space.lock();
 
@@ -528,18 +533,18 @@ fn wait4(frame: &mut TrapFrame) {
 }
 
 fn getpid(frame: &mut TrapFrame) {
-    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap()).process.pid as u64;
+    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.pid) as u64;
 }
 
 fn getppid(frame: &mut TrapFrame) {
-    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap())
+    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone())
     .process
     .ppid
     .load(Ordering::Relaxed) as u64;
 }
 
 fn gettid(frame: &mut TrapFrame) {
-    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap()).tid as u64;
+    frame.rax = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().tid) as u64;
 }
 
 fn kill(frame: &mut TrapFrame) {
@@ -600,6 +605,250 @@ fn rt_sigprocmask(frame: &mut TrapFrame) {
             return_errno!(frame, e)
         }
     }
+}
+
+const SA_RESTART: u32 =     0x10000000;
+const SA_SIGINFO: u32 =     0x00000004;
+const SA_RESTORER: u32 =    0x04000000;
+const SA_NOCLDSTOP: u32 =   0x00000001;
+const SA_NOCLDWAIT: u32 =   0x00000002;
+const SA_NODEFER: u32 =     0x40000000;
+const SA_RESETHAND: u32 =   0x80000000;
+const SA_ONSTACK: u32 =     0x08000000;
+
+#[repr(C)]
+#[derive(Default)]
+struct SigAction {
+    sa_handler: u64,
+    sa_flags: u32,
+    sa_restorer: u64,
+    sa_mask: u64,
+}
+
+impl From<SigAction> for task::SigHandler {
+    fn from(value: SigAction) -> Self {
+        let mut flags = 0;
+
+        if value.sa_flags & SA_NOCLDSTOP != 0 { flags |= task::SIGFLAG_NOCLDSTOP; }
+        if value.sa_flags & SA_NOCLDWAIT != 0 { flags |= task::SIGFLAG_NOCLDWAIT; }
+        if value.sa_flags & SA_NODEFER != 0 { flags |= task::SIGFLAG_NODEFER; }
+        if value.sa_flags & SA_RESETHAND != 0 { flags |= task::SIGFLAG_RESETHAND; }
+        if value.sa_flags & SA_ONSTACK != 0 { flags |= task::SIGFLAG_ONSTACK; }
+        if value.sa_flags & SA_RESTART != 0 { flags |= task::SIGFLAG_RESTART; }
+        if value.sa_flags & SA_SIGINFO != 0 { flags |= task::SIGFLAG_SIGINFO; }
+        if value.sa_flags & SA_RESTORER != 0 { flags |= task::SIGFLAG_RESTORER; }
+
+        Self {
+            handler: value.sa_handler,
+            flags,
+            mask: value.sa_mask << 1,
+            restorer: value.sa_restorer,
+        }
+    }
+}
+
+impl From<task::SigHandler> for SigAction {
+    fn from(value: task::SigHandler) -> Self {
+        let mut flags = 0;
+
+        if value.flags & task::SIGFLAG_NOCLDSTOP != 0 { flags |= SA_NOCLDSTOP; }
+        if value.flags & task::SIGFLAG_NOCLDWAIT != 0 { flags |= SA_NOCLDWAIT; }
+        if value.flags & task::SIGFLAG_NODEFER != 0 { flags |= SA_NODEFER; }
+        if value.flags & task::SIGFLAG_RESETHAND != 0 { flags |= SA_RESETHAND; }
+        if value.flags & task::SIGFLAG_ONSTACK != 0 { flags |= SA_ONSTACK; }
+        if value.flags & task::SIGFLAG_RESTART != 0 { flags |= SA_RESTART; }
+        if value.flags & task::SIGFLAG_SIGINFO != 0 { flags |= SA_SIGINFO; }
+        if value.flags & task::SIGFLAG_RESTORER != 0 { flags |= SA_RESTORER; } 
+
+        Self {
+            sa_handler: value.handler,
+            sa_flags: flags,
+            sa_restorer: value.restorer,
+            sa_mask: value.mask >> 1,
+        }
+    }
+}
+
+fn rt_sigaction(frame: &mut TrapFrame) {
+    const SUPPORTED_FLAGS: u32 = SA_RESTART
+    | SA_SIGINFO
+    | SA_NOCLDSTOP
+    | SA_NOCLDWAIT
+    | SA_NODEFER
+    | SA_RESETHAND
+    | SA_ONSTACK
+    | SA_RESTORER;
+    let signum = frame.rdi as usize;
+
+    if frame.r10 != 8 || signum == 0 || signum > 31 { 
+        return_errno!(frame, Errno::EINVAL) 
+    }
+
+    frame.rax = 0;
+
+    let act = {
+        if frame.rsi != 0 {
+            let mut act = SigAction::default();
+
+            if let Some(e) = copy_from_user(
+                core::ptr::from_mut(&mut act) as *mut u8, 
+                frame.rsi, 
+                core::mem::size_of::<SigAction>()
+            )
+            .err()
+            {
+                return_errno!(frame, e)
+            }
+
+            if (act.sa_flags & !SUPPORTED_FLAGS) != 0 {
+                return_errno!(frame, Errno::EINVAL)
+            }
+
+            Some(act)
+        } else {
+            None
+        }
+    };
+
+    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
+
+    let old = if let Some(act) = act {
+        if signum == 9 || signum == 19 {
+            return_errno!(frame, Errno::EINVAL) // cannot register a new handler for these 2
+        }
+
+        core::mem::replace(
+            &mut current_thread.process.signals.lock().actions[signum], 
+            Some(task::SigHandler::from(act))
+        )
+    } else {
+        current_thread.process.signals.lock().actions[signum]
+    };
+
+    if let Some(old_act) = old && frame.rdx != 0 {
+        let old_act = SigAction::from(old_act);
+
+        if let Some(e) = copy_to_user(
+            frame.rdx, 
+            core::ptr::from_ref(&old_act) as *mut u8, 
+            core::mem::size_of::<SigAction>()
+        )
+        .err()
+        {
+            return_errno!(frame, e)
+        }
+    } else if frame.rdx != 0 {
+        let old_act = SigAction::default();
+
+        if let Some(e) = copy_to_user(
+            frame.rdx, 
+            core::ptr::from_ref(&old_act) as *mut u8, 
+            core::mem::size_of::<SigAction>()
+        )
+        .err()
+        {
+            return_errno!(frame, e)
+        }
+    }
+}
+
+fn rt_sigreturn(frame: &mut TrapFrame) {
+    task::signal::finish_signal(frame);
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AltStack{
+    ss_sp: u64,
+    ss_flags: u32,
+    ss_size: usize,
+}
+
+impl From<task::SigStack> for AltStack {
+    fn from(value: task::SigStack) -> Self {
+        Self { ss_sp: value.stack.0, ss_flags: value.flags as u32, ss_size: value.size as usize }
+    }
+}
+
+impl From<AltStack> for task::SigStack {
+    fn from(value: AltStack) -> Self {
+        let mut v = Self { 
+            stack: VirtAddr(value.ss_sp), 
+            flags: value.ss_flags as u64, 
+            size: value.ss_size as u64, 
+            sig_depth: 0 
+        };
+
+        if (v.flags & task::SIGSTACK_ONSTACK) != 0 { v.sig_depth = 1}
+
+        v
+    }
+}
+
+fn sigaltstack(frame: &mut TrapFrame) {
+    let new = {
+        if frame.rdi != 0 {
+            let mut stack = AltStack::default();
+            if let Some(e) = copy_from_user(core::ptr::from_mut(
+                &mut stack) as *mut u8, 
+                frame.rdi, 
+                core::mem::size_of::<AltStack>()
+            )
+            .err()
+            {
+                return_errno!(frame, e)
+            }
+
+            if stack.ss_size < 8192 {
+                return_errno!(frame, Errno::EINVAL)
+            }
+
+            Some(stack)
+        } else {
+            None
+        }
+    };
+
+    let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
+
+    let old = if let Some(stack) = new {
+        let alt_stack = SigStack::from(stack);
+
+        core::mem::replace(
+            &mut *current_thread.alt_sigstack.lock(), 
+            Some(alt_stack)
+        )
+    } else {
+        *current_thread.alt_sigstack.lock()
+    };
+
+    if let Some(stack) = old && frame.rsi != 0 {
+        let alt_stack = AltStack::from(stack);
+
+        if let Some(e) = copy_to_user(
+            frame.rsi,
+            core::ptr::from_ref(&alt_stack) as *mut u8, 
+            core::mem::size_of::<AltStack>()
+        )
+        .err()
+        {
+            return_errno!(frame, e)
+        }
+    } else if frame.rsi != 0 {
+        let old = AltStack::default();
+
+        if let Some(e) = copy_to_user(
+            frame.rsi, 
+            core::ptr::from_ref(&old) as *mut u8, 
+            core::mem::size_of::<AltStack>()
+        )
+        .err()
+        {
+            return_errno!(frame, e)
+        }
+    }
+
+    frame.rax = 0;
 }
 
 fn fork(frame: &mut TrapFrame) {

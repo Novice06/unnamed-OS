@@ -1460,6 +1460,484 @@ static int t_ignored_no_eintr(void)
     return guarded(ignored_no_eintr_body);
 }
 
+/* ------------------------------------------------------------ signal handlers */
+
+static int fp_ok(int k, long n); /* defined with the CPU-state tests */
+
+static volatile sig_atomic_t g_got, g_signo, g_info_signo, g_m1, g_m2;
+static volatile int g_flag, g_hits;
+static const char *g_ack_path;
+
+static void h_count(int sig) { (void)sig; g_got++; }
+
+static void h_basic(int sig, siginfo_t *info, void *uc)
+{
+    (void)uc;
+    g_got++;
+    g_signo = sig;
+    g_info_signo = info ? info->si_signo : -1;
+    sigset_t cur;
+    sigprocmask(SIG_BLOCK, NULL, &cur);
+    g_m1 = sigismember(&cur, SIGUSR1);
+    g_m2 = sigismember(&cur, SIGUSR2);
+}
+
+static void h_nodefer(int sig)
+{
+    g_got++;
+    sigset_t cur;
+    sigprocmask(SIG_BLOCK, NULL, &cur);
+    g_m1 = sigismember(&cur, sig);
+}
+
+static void h_hit(int sig) { (void)sig; if (++g_hits >= 20) g_flag = 1; }
+
+static void h_fp(int sig) /* clobbers the SSE registers on purpose */
+{
+    (void)sig;
+    volatile double a = 1.5;
+    for (int i = 0; i < 200; i++)
+        a = a * 1.0001 + 0.25;
+}
+
+static void h_ack(int sig) /* async-signal-safe: tells the parent "I ran" */
+{
+    (void)sig;
+    g_hits++;
+    int fd = open(g_ack_path, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* A leaf function written in assembly: fills every general register and three
+ * slots of the red zone (below rsp) with patterns, spins until *flag != 0, then
+ * checks that nothing changed. A signal handler may interrupt it anywhere. */
+int sig_asm_spin(volatile int *flag);
+__asm__(
+    ".text\n"
+    ".globl sig_asm_spin\n"
+    ".type sig_asm_spin, @function\n"
+    "sig_asm_spin:\n"
+    "    push %rbx\n    push %rbp\n    push %r12\n    push %r13\n    push %r14\n    push %r15\n"
+    "    movabs $0x1111111111111111, %rax\n    mov %rax, -8(%rsp)\n"
+    "    movabs $0x2222222222222222, %rax\n    mov %rax, -64(%rsp)\n"
+    "    movabs $0x3333333333333333, %rax\n    mov %rax, -128(%rsp)\n"
+    "    movabs $0xB1B1B1B1B1B1B1B1, %rbx\n"
+    "    movabs $0xB2B2B2B2B2B2B2B2, %rbp\n"
+    "    movabs $0xC1C1C1C1C1C1C1C1, %r12\n"
+    "    movabs $0xC2C2C2C2C2C2C2C2, %r13\n"
+    "    movabs $0xC3C3C3C3C3C3C3C3, %r14\n"
+    "    movabs $0xC4C4C4C4C4C4C4C4, %r15\n"
+    "    movabs $0xD1D1D1D1D1D1D1D1, %rsi\n"
+    "    movabs $0xD2D2D2D2D2D2D2D2, %rdx\n"
+    "    movabs $0xD3D3D3D3D3D3D3D3, %rcx\n"
+    "    movabs $0xE1E1E1E1E1E1E1E1, %r8\n"
+    "    movabs $0xE2E2E2E2E2E2E2E2, %r9\n"
+    "    movabs $0xE3E3E3E3E3E3E3E3, %r10\n"
+    "    movabs $0xE4E4E4E4E4E4E4E4, %r11\n"
+    "1:  cmpl $0, (%rdi)\n"
+    "    je 1b\n"
+    "    movabs $0xB1B1B1B1B1B1B1B1, %rax\n    cmp %rax, %rbx\n    jne 9f\n"
+    "    movabs $0xB2B2B2B2B2B2B2B2, %rax\n    cmp %rax, %rbp\n    jne 9f\n"
+    "    movabs $0xC1C1C1C1C1C1C1C1, %rax\n    cmp %rax, %r12\n    jne 9f\n"
+    "    movabs $0xC2C2C2C2C2C2C2C2, %rax\n    cmp %rax, %r13\n    jne 9f\n"
+    "    movabs $0xC3C3C3C3C3C3C3C3, %rax\n    cmp %rax, %r14\n    jne 9f\n"
+    "    movabs $0xC4C4C4C4C4C4C4C4, %rax\n    cmp %rax, %r15\n    jne 9f\n"
+    "    movabs $0xD1D1D1D1D1D1D1D1, %rax\n    cmp %rax, %rsi\n    jne 9f\n"
+    "    movabs $0xD2D2D2D2D2D2D2D2, %rax\n    cmp %rax, %rdx\n    jne 9f\n"
+    "    movabs $0xD3D3D3D3D3D3D3D3, %rax\n    cmp %rax, %rcx\n    jne 9f\n"
+    "    movabs $0xE1E1E1E1E1E1E1E1, %rax\n    cmp %rax, %r8\n    jne 9f\n"
+    "    movabs $0xE2E2E2E2E2E2E2E2, %rax\n    cmp %rax, %r9\n    jne 9f\n"
+    "    movabs $0xE3E3E3E3E3E3E3E3, %rax\n    cmp %rax, %r10\n    jne 9f\n"
+    "    movabs $0xE4E4E4E4E4E4E4E4, %rax\n    cmp %rax, %r11\n    jne 9f\n"
+    "    movabs $0x1111111111111111, %rax\n    cmp %rax, -8(%rsp)\n    jne 9f\n"
+    "    movabs $0x2222222222222222, %rax\n    cmp %rax, -64(%rsp)\n    jne 9f\n"
+    "    movabs $0x3333333333333333, %rax\n    cmp %rax, -128(%rsp)\n    jne 9f\n"
+    "    xor %eax, %eax\n"
+    "    jmp 8f\n"
+    "9:  mov $1, %eax\n"
+    "8:  pop %r15\n    pop %r14\n    pop %r13\n    pop %r12\n    pop %rbp\n    pop %rbx\n    ret\n"
+    ".size sig_asm_spin, .-sig_asm_spin\n"
+    ".pushsection .note.GNU-stack,\"\",@progbits\n.popsection\n"
+);
+
+#define HANDLER_SKIP_CHECK()                                                        \
+    do {                                                                            \
+        if (syscall_missing(SYS_rt_sigaction) || syscall_missing(SYS_kill) ||       \
+            syscall_missing(SYS_getpid) || syscall_missing(SYS_rt_sigprocmask)) {   \
+            say("    rt_sigaction/kill/getpid/rt_sigprocmask not all implemented\n"); \
+            return T_SKIP;                                                          \
+        }                                                                           \
+    } while (0)
+
+struct ksa { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
+
+static int sigaction_errors_body(void)
+{
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h_count;
+    EXPECT_ERR(sigaction(SIGKILL, &sa, NULL), EINVAL);
+    EXPECT_ERR(sigaction(SIGSTOP, &sa, NULL), EINVAL);
+    EXPECT(sigaction(SIGKILL, NULL, &old) == 0); /* querying them is allowed */
+
+    struct ksa k;
+    memset(&k, 0, sizeof k);
+    EXPECT_ERR(syscall(SYS_rt_sigaction, SIGUSR1, &k, NULL, 4), EINVAL);     /* wrong sigset size */
+    EXPECT_ERR(syscall(SYS_rt_sigaction, SIGUSR1, (void *)1, NULL, 8), EFAULT);
+    EXPECT_ERR(syscall(SYS_rt_sigaction, SIGUSR1, NULL, (void *)1, 8), EFAULT);
+    EXPECT_ERR(syscall(SYS_rt_sigaction, 0, &k, NULL, 8), EINVAL);
+    EXPECT_ERR(syscall(SYS_rt_sigaction, 65, &k, NULL, 8), EINVAL);
+    return T_PASS;
+}
+
+static int t_sigaction_errors(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sigaction_errors_body);
+}
+
+static int sig_self_body(void)
+{
+    struct sigaction sa, old;
+    sigset_t cur, one, two;
+    pid_t me = getpid();
+
+    /* 1. delivery before kill() returns; arguments; mask inside and after the handler */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = h_basic;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR2);
+    EXPECT(sigaction(SIGUSR1, &sa, NULL) == 0);
+    EXPECT(kill(me, SIGUSR1) == 0);
+    EXPECT(g_got == 1);
+    EXPECT(g_signo == SIGUSR1 && g_info_signo == SIGUSR1);
+    EXPECT(g_m1 == 1 && g_m2 == 1); /* blocked inside the handler: the signal itself + sa_mask */
+    EXPECT(sigprocmask(SIG_BLOCK, NULL, &cur) == 0);
+    EXPECT(sigismember(&cur, SIGUSR1) == 0 && sigismember(&cur, SIGUSR2) == 0); /* restored by sigreturn */
+    EXPECT(sigaction(SIGUSR1, NULL, &old) == 0);
+    EXPECT(old.sa_sigaction == h_basic && (old.sa_flags & SA_SIGINFO));
+    EXPECT(sigismember(&old.sa_mask, SIGUSR2) == 1); /* sa_mask comes back in the user's bit order */
+
+    /* 2. SA_NODEFER: the signal is not blocked inside its own handler */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h_nodefer;
+    sa.sa_flags = SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    g_got = 0;
+    g_m1 = 99;
+    EXPECT(sigaction(SIGUSR2, &sa, NULL) == 0);
+    EXPECT(kill(me, SIGUSR2) == 0);
+    EXPECT(g_got == 1 && g_m1 == 0);
+
+    /* 3. SA_RESETHAND: a one-shot handler */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h_count;
+    sa.sa_flags = SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    g_got = 0;
+    EXPECT(sigaction(SIGUSR1, &sa, NULL) == 0);
+    EXPECT(kill(me, SIGUSR1) == 0);
+    EXPECT(g_got == 1);
+    EXPECT(sigaction(SIGUSR1, NULL, &old) == 0);
+    EXPECT(old.sa_handler == SIG_DFL);
+
+    /* 4. SIG_IGN: nothing happens */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    EXPECT(sigaction(SIGUSR2, &sa, NULL) == 0);
+    g_got = 0;
+    EXPECT(kill(me, SIGUSR2) == 0);
+    EXPECT(g_got == 0);
+
+    /* 5. blocked -> pending -> delivered the moment it is unblocked */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h_count;
+    sigemptyset(&sa.sa_mask);
+    EXPECT(sigaction(SIGUSR1, &sa, NULL) == 0);
+    EXPECT(sigaction(SIGUSR2, &sa, NULL) == 0);
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    EXPECT(sigprocmask(SIG_BLOCK, &one, NULL) == 0);
+    g_got = 0;
+    EXPECT(kill(me, SIGUSR1) == 0);
+    EXPECT(g_got == 0);
+    EXPECT(sigprocmask(SIG_UNBLOCK, &one, NULL) == 0);
+    EXPECT(g_got == 1); /* delivered before sigprocmask() returned */
+
+    /* 6. two different pending signals: both are delivered */
+    sigemptyset(&two);
+    sigaddset(&two, SIGUSR1);
+    sigaddset(&two, SIGUSR2);
+    EXPECT(sigprocmask(SIG_BLOCK, &two, NULL) == 0);
+    g_got = 0;
+    EXPECT(kill(me, SIGUSR1) == 0);
+    EXPECT(kill(me, SIGUSR2) == 0);
+    EXPECT(g_got == 0);
+    EXPECT(sigprocmask(SIG_UNBLOCK, &two, NULL) == 0);
+    EXPECT(g_got == 2);
+    return T_PASS;
+}
+
+static int t_sig_self(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_self_body);
+}
+
+/* handlers interrupt a leaf function at random points: every register and the red zone must survive */
+static int sig_async_body(void)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = h_hit;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGUSR1, &sa, NULL) != 0)
+            _exit(10);
+        if (make_file(FP("t_sigasm_ready"), "r", 0644) != 0)
+            _exit(11);
+        _exit(sig_asm_spin(&g_flag)); /* 0 = intact, 1 = something was corrupted */
+    }
+    EXPECT(wait_for_file(FP("t_sigasm_ready")) == 0);
+    int st = 0;
+    pid_t r = 0;
+    for (int i = 0; i < 400 && r == 0; i++) {
+        guard_progress();
+        EXPECT(kill(p, SIGUSR1) == 0);
+        delay();
+        r = waitpid(p, &st, WNOHANG);
+    }
+    if (r != p) {
+        kill(p, SIGKILL);
+        waitpid(p, &st, 0);
+        FAILF("the handler never ran 20 times");
+    }
+    if (!WIFEXITED(st))
+        FAILF("the child was killed (status 0x%x): the signal frame or sigreturn is broken", st);
+    if (WEXITSTATUS(st) != 0)
+        FAILF("a register or the red zone changed across a handler (child exit %d)", WEXITSTATUS(st));
+    return T_PASS;
+}
+
+static int t_sig_async(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_async_body);
+}
+
+/* the handler clobbers the SSE registers while the child computes in doubles */
+static int sig_fp_body(void)
+{
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = h_fp;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGUSR1, &sa, NULL) != 0)
+            _exit(10);
+        if (make_file(FP("t_sigfp_ready"), "r", 0644) != 0)
+            _exit(11);
+        _exit(fp_ok(3, 40000000L) ? 0 : 200);
+    }
+    EXPECT(wait_for_file(FP("t_sigfp_ready")) == 0);
+    int st = 0;
+    pid_t r = 0;
+    for (int i = 0; i < 3000 && r == 0; i++) {
+        if (i % 16 == 0)
+            guard_progress();
+        EXPECT(kill(p, SIGUSR1) == 0);
+        for (volatile long d = 0; d < 3000000L; d++)
+            ;
+        r = waitpid(p, &st, WNOHANG);
+    }
+    if (r != p) {
+        kill(p, SIGKILL);
+        waitpid(p, &st, 0);
+        FAILF("the child never finished its floating-point loop");
+    }
+    if (!WIFEXITED(st))
+        FAILF("the child was killed (status 0x%x)", st);
+    if (WEXITSTATUS(st) == 200)
+        FAILF("SSE state corrupted by a handler: the live registers must be saved and restored by the signal frame");
+    EXPECT(WEXITSTATUS(st) == 0);
+    return T_PASS;
+}
+
+static int t_sig_fp(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_fp_body);
+}
+
+/* SA_RESTART: a blocked read() is restarted after the handler; without it, EINTR */
+static int restart_case(int flags, int want_eintr, const char *ready, const char *ack)
+{
+    int fds[2];
+    EXPECT(pipe(fds) == 0);
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = h_ack;
+        sa.sa_flags = flags;
+        sigemptyset(&sa.sa_mask);
+        g_ack_path = ack;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0)
+            _exit(10);
+        close(fds[1]);
+        if (make_file(ready, "r", 0644) != 0)
+            _exit(11);
+        char c = 0;
+        errno = 0;
+        ssize_t n = read(fds[0], &c, 1);
+        int e = errno;
+        if (g_hits != 1)
+            _exit(12);
+        if (n == 1 && c == 'k')
+            _exit(want_eintr ? 13 : 0);
+        if (n < 0 && e == EINTR)
+            _exit(want_eintr ? 0 : 14);
+        _exit(15);
+    }
+    EXPECT(close(fds[0]) == 0);
+    EXPECT(wait_for_file(ready) == 0);
+    delay(); /* the child is now blocked in read() */
+    EXPECT(kill(p, SIGUSR1) == 0);
+    EXPECT(wait_for_file(ack) == 0); /* the handler has run */
+    if (!want_eintr)
+        EXPECT(write(fds[1], "k", 1) == 1);
+    int code = reap(p);
+    if (code != 0)
+        FAILF("child exit %d (12 handler count, 13 read restarted without SA_RESTART, "
+              "14 EINTR although SA_RESTART, 15 other)", code);
+    EXPECT(close(fds[1]) == 0);
+    return T_PASS;
+}
+
+static int sig_restart_body(void)
+{
+    int r = restart_case(SA_RESTART, 0, FP("t_rs_ready1"), FP("t_rs_ack1"));
+    if (r != T_PASS)
+        return r;
+    return restart_case(0, 1, FP("t_rs_ready2"), FP("t_rs_ack2"));
+}
+
+static int t_sig_restart(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_restart_body);
+}
+
+/* a stop + continue must be invisible to a blocked read(): no EINTR */
+static int sig_stopcont_body(void)
+{
+    int fds[2];
+    EXPECT(pipe(fds) == 0);
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        close(fds[1]);
+        if (make_file(FP("t_sc_ready"), "r", 0644) != 0)
+            _exit(11);
+        char c = 0;
+        errno = 0;
+        ssize_t n = read(fds[0], &c, 1);
+        if (n == 1 && c == 'k')
+            _exit(0);
+        _exit(n < 0 && errno == EINTR ? 14 : 15);
+    }
+    EXPECT(close(fds[0]) == 0);
+    EXPECT(wait_for_file(FP("t_sc_ready")) == 0);
+    delay();
+    EXPECT(kill(p, SIGSTOP) == 0);
+    delay();
+    EXPECT(kill(p, SIGCONT) == 0);
+    delay();
+    EXPECT(write(fds[1], "k", 1) == 1);
+    int code = reap(p);
+    if (code != 0)
+        FAILF("child exit %d (14 = read() returned EINTR because of SIGSTOP/SIGCONT)", code);
+    EXPECT(close(fds[1]) == 0);
+    return T_PASS;
+}
+
+static int t_sig_stopcont(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_stopcont_body);
+}
+
+/* fork keeps handlers and mask; execve resets handlers (ignored ones stay ignored), keeps the mask */
+static int exec_sig(void)
+{
+    struct sigaction o1, o2;
+    sigset_t m;
+    if (sigaction(SIGUSR1, NULL, &o1) != 0 || sigaction(SIGUSR2, NULL, &o2) != 0)
+        return 64;
+    sigprocmask(SIG_BLOCK, NULL, &m);
+    if (o1.sa_handler != SIG_DFL)
+        return 61;
+    if (o2.sa_handler != SIG_IGN)
+        return 62;
+    if (sigismember(&m, SIGTERM) != 1)
+        return 63;
+    return 60;
+}
+
+static int sig_inherit_body(void)
+{
+    struct sigaction sa;
+    sigset_t m;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h_count;
+    sigemptyset(&sa.sa_mask);
+    EXPECT(sigaction(SIGUSR1, &sa, NULL) == 0);
+    sa.sa_handler = SIG_IGN;
+    EXPECT(sigaction(SIGUSR2, &sa, NULL) == 0);
+    sigemptyset(&m);
+    sigaddset(&m, SIGTERM);
+    EXPECT(sigprocmask(SIG_BLOCK, &m, NULL) == 0);
+
+    pid_t p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) { /* the handler was inherited */
+        g_got = 0;
+        if (kill(getpid(), SIGUSR1) != 0)
+            _exit(2);
+        _exit(g_got == 1 ? 0 : 1);
+    }
+    int code = reap(p);
+    if (code != 0)
+        FAILF("after fork the handler did not run in the child (exit %d)", code);
+
+    p = fork();
+    EXPECT(p >= 0);
+    if (p == 0) {
+        char *args[] = { self_path, "--exec-sig", NULL };
+        char *envs[] = { NULL };
+        execve(self_path, args, envs);
+        _exit(120);
+    }
+    code = reap(p);
+    if (code != 60)
+        FAILF("after execve: exit %d (61 handler not reset, 62 SIG_IGN lost, 63 mask lost, 120 execve failed)", code);
+    return T_PASS;
+}
+
+static int t_sig_inherit(void)
+{
+    HANDLER_SKIP_CHECK();
+    return guarded(sig_inherit_body);
+}
+
 #ifdef TEST_KERNEL_SIGNALS
 /* Signals generated BY THE KERNEL. Build with -DTEST_KERNEL_SIGNALS once page
  * faults / exceptions / SIGPIPE raise signals: until then a user-mode fault
@@ -1473,6 +1951,7 @@ static void do_fpe(void) /* a real div: the compiler would fold "1 / z" into a c
                      ::: "eax", "ecx", "edx", "cc");
 }
 static void do_hlt(void)         { __asm__ volatile("hlt"); } /* privileged: #GP in ring 3 */
+static void do_stray_sigreturn(void) { syscall(SYS_rt_sigreturn); } /* no signal frame exists */
 static void do_sigpipe(void)
 {
     int f[2];
@@ -1507,6 +1986,7 @@ static int t_fault_signals(void)
     if ((r = fault_expect("hlt in ring 3", do_hlt, SIGSEGV)) != T_PASS) return r;
     if ((r = fault_expect("ud2", do_ill, SIGILL)) != T_PASS) return r;
     if ((r = fault_expect("division by zero", do_fpe, SIGFPE)) != T_PASS) return r;
+    if ((r = fault_expect("rt_sigreturn without a frame", do_stray_sigreturn, SIGSEGV)) != T_PASS) return r;
     return fault_expect("write to a pipe without readers", do_sigpipe, SIGPIPE);
 }
 #endif
@@ -1609,6 +2089,13 @@ static const struct test tests[] = {
     { "kill_blocked_read", t_kill_reader },
     { "kill_read_race",    t_kill_race },
     { "ignored_no_eintr",  t_ignored_no_eintr },
+    { "sigaction_errors",  t_sigaction_errors },
+    { "handler_self",      t_sig_self },
+    { "handler_async_regs", t_sig_async },
+    { "handler_fp_state",  t_sig_fp },
+    { "handler_restart",   t_sig_restart },
+    { "stop_cont_restart", t_sig_stopcont },
+    { "handler_inherit",   t_sig_inherit },
 #ifdef TEST_KERNEL_SIGNALS
     { "kernel_signals",    t_fault_signals },
 #endif
@@ -1623,6 +2110,8 @@ int main(int argc, char **argv)
 
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0)
         return exec_child(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "--exec-sig") == 0)
+        return exec_sig();
 
 #ifdef HOST_TEST
     struct rlimit nocore = { 0, 0 };

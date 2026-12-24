@@ -122,7 +122,7 @@ pub fn sys_fork(frame: &crate::TrapFrame) -> Result<usize, Errno> {
         let tid = crate::task::manager::alloc_tid();
 
         crate::task::manager::TASK_MANAGER.add_thread(
-            current_thread.derive_in(child_proc.clone(), VirtAddr(0), Some(new_frame), tid)?,
+            current_thread.forked(child_proc.clone(), VirtAddr(0), Some(new_frame), tid)?,
             tid
         )
     };
@@ -313,6 +313,7 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
                 return Err(Errno::EINTR);   // this means we are already expected to die
             }
 
+            current_process.reset_sighand_on_exec();
             current_process.close_cloexec_res();
             AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.lock());
 
@@ -320,8 +321,22 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
             (elf.entry, VirtAddr(stack_top))
         };
 
-        let frame = crate::TrapFrame::user_frame(stack_top, entry_point);
-        crate::task::manager::spawn_user_thread(frame, current_process);
+        let new_thread = {
+            let tid = task::manager::alloc_tid();
+            let frame = crate::TrapFrame::user_frame(stack_top, entry_point);
+            let current_thread = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().clone());
+
+            let thread = current_thread.execed(current_process.clone(), entry_point, Some(frame), tid)?;
+            thread.alt_sigstack.lock().take();
+
+            task::manager::TASK_MANAGER.add_thread(thread, tid)
+        };
+
+        current_process.add_thread(Arc::downgrade(&new_thread));
+        match task::scheduler::schedule_thread(new_thread) {
+            Ok(_) => (),
+            Err(_) => panic!("failed to schedule a new thread"),
+        };
     }
 
     crate::task::manager::exit_thread(0);

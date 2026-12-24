@@ -5,6 +5,8 @@
 
 #include <task/rust_interface.h>
 
+#include <syscall/syscall.h>
+
 #include "isr.h"
 
 static const char* const g_Exceptions[] = {
@@ -74,7 +76,10 @@ void ISR_handler(TrapFrame* regs)
     }
 
     // we come from usermode
-    if ((regs->cs & 3) == 3) TASK_before_usermode(regs);
+    if ((regs->cs & 3) == 3) {
+        if (regs->interrupt == SYSCALL_INT) TASK_before_usermode(regs, true);
+        else TASK_before_usermode(regs, false);
+    }
 }
 
 void ISR_registerNewHandler(int interrupt, ISRHandler handler)

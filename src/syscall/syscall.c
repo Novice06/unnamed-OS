@@ -5,6 +5,8 @@
 
 #include <utils/utils.h>
 
+#include "syscall.h"
+
 #define IA32_EFER 0xC0000080
 #define IA32_STAR 0xC0000081
 #define IA32_LSTAR 0xC0000082
@@ -47,6 +49,6 @@ void SYSCALL_init_bootstrap()
 
     // enable interrupt syscalls
     extern void ISR128();
-    IDT_setGate(0x80, ISR128, INTERRUPT_GATE | DPL_USER | GATE_PRESENT); // grant this interrupt authorisation to be called from usermode
-    ISR_registerNewHandler(0x80, SYSCALL_dispatcher);
+    IDT_setGate(SYSCALL_INT, ISR128, INTERRUPT_GATE | DPL_USER | GATE_PRESENT); // grant this interrupt authorisation to be called from usermode
+    ISR_registerNewHandler(SYSCALL_INT, SYSCALL_dispatcher);
 }

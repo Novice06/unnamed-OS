@@ -45,6 +45,7 @@ SYSCALL_entry :
     call SYSCALL_dispatcher
 
     mov rdi, rsp
+    mov rsi, 1
     call TASK_before_usermode
 
     pop rax             ; restore old segment
@@ -67,8 +68,7 @@ SYSCALL_entry :
     pop r14
     pop r15
 
-    add rsp, 40
-    pop rsp     ; restoring user stack
-
     swapgs
-    o64 sysret
+
+    add rsp, 16         ; remove error code and interrupt number
+    iretq                ; will pop: cs, rip, rflags, ss, rsp

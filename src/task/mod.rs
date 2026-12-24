@@ -49,16 +49,42 @@ pub enum Reason {
     SIBLINGS,
 }
 
-struct Signal {
-    // action:
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+
+pub const SIGFLAG_NOCLDSTOP: u64   = 1 << 0;
+pub const SIGFLAG_NOCLDWAIT: u64   = 1 << 1;
+pub const SIGFLAG_NODEFER: u64     = 1 << 2;
+pub const SIGFLAG_RESETHAND: u64   = 1 << 3;
+pub const SIGFLAG_ONSTACK: u64     = 1 << 4;
+pub const SIGFLAG_FORCEDFL: u64    = 1 << 5;    // force default action no matter what
+pub const SIGFLAG_RESTART: u64     = 1 << 6;   // if the task is waiting in an uninterruptible state dont interrupt it
+pub const SIGFLAG_SIGINFO: u64     = 1 << 7;    // non relevant flag for the kernel because we always give the user all the infos
+pub const SIGFLAG_RESTORER: u64         = 1 << 8;    // same as the above 
+
+#[derive(Clone, Copy)]
+pub struct SigHandler { 
+    pub handler: u64, 
+    pub flags: u64, 
+    pub mask: u64, 
+    pub restorer: u64,
+}
+
+pub struct Signal {
+    pub actions: [Option<SigHandler>; 64],
     shared_pending: u64,
     group_exit: Option<Reason>,
     stopped: bool,
 }
 
 impl Signal {
-    const fn new() -> Self {
-        Self { shared_pending: 0, group_exit: None, stopped: false }
+    fn new() -> Self {
+        Self {
+            actions: core::array::from_fn(|_| None),
+            shared_pending: 0, 
+            group_exit: None, 
+            stopped: false 
+        }
     }
 }
 
@@ -88,7 +114,7 @@ pub struct Process {
     pub pid: PID,
     pub ppid: AtomicUsize,
     state: AtomicU8,
-    signals: SpinLockIrqSave<Signal>,
+    pub signals: SpinLockIrqSave<Signal>,
     pub addr_space: Mutex<AddressSpace>,
     cr3: PhyAddr,
     children: SpinLockIrqSave<Vec<Arc<Process>>>,
@@ -183,9 +209,9 @@ impl Process {
             current_dir: self.current_dir.clone()
         };
 
-        // stuff inherited for the parent
+        // stuff inherited from the parent
         AddressSpace::clone(&*self.addr_space.lock(), &mut *child.addr_space.lock());
-
+        child.signals.lock().actions = self.signals.lock().actions;
 
         for (idx, resource) in self.resources.lock().iter().enumerate() {
             if let Some(res) = resource {
@@ -227,6 +253,18 @@ impl Process {
 
         resources[index] = Some(res);
         Some(index)
+    }
+
+    pub fn reset_sighand_on_exec(&self) {
+        for action in self.signals.lock().actions.iter_mut() {
+            if let Some(handler) = action 
+                && handler.handler == SIG_IGN
+            {
+                continue;
+            }
+
+            action.take();
+        }
     }
 
     fn close_resource(&self) {
@@ -303,6 +341,17 @@ impl ThreadState {
     }
 }
 
+pub const SIGSTACK_ONSTACK: u64 = 1 << 0;
+pub const SIGSTACK_DISABLE: u64 = 1 << 1;
+
+#[derive(Clone, Copy)]
+pub struct SigStack {
+    pub stack: VirtAddr,
+    pub flags: u64,
+    pub size: u64,
+    pub sig_depth: usize,
+}
+
 #[repr(C, align(16))]
 pub struct SSEState {
     pub data: [u8; 512],
@@ -335,9 +384,10 @@ pub struct Thread {
     fs_base: AtomicU64,
     sse_state: SSEState,
     entry_point: VirtAddr,
-    pending_signals: AtomicU64,
-    pub blocked_signals: AtomicU64
-    // dont forget when adding new entries to check the derive_in method
+    pub pending_signals: AtomicU64,
+    pub blocked_signals: AtomicU64,
+    pub alt_sigstack: SpinLockIrqSave<Option<SigStack>>,
+    // dont forget when adding new entries to check the forked, execed method
 }
 
 impl Thread {
@@ -358,6 +408,7 @@ impl Thread {
             entry_point: VirtAddr(0),
             pending_signals: AtomicU64::new(0),
             blocked_signals: AtomicU64::new(0),
+            alt_sigstack: SpinLockIrqSave::new(None),
         }
     }
 
@@ -386,15 +437,28 @@ impl Thread {
             entry_point,
             pending_signals: AtomicU64::new(0),
             blocked_signals: AtomicU64::new(0),
+            alt_sigstack: SpinLockIrqSave::new(None),
         })
     }
 
-    pub fn derive_in(&self, new_process: Arc<Process>, entry_point: VirtAddr, user_frame: Option<crate::TrapFrame>, id: TID) -> Result<Self, TaskError> {
+    pub fn forked(&self, new_process: Arc<Process>, entry_point: VirtAddr, user_frame: Option<crate::TrapFrame>, id: TID) -> Result<Self, TaskError> {
         let mut new = Self::new(entry_point, user_frame, new_process, id)?;
 
         new.set_fs(self.get_fs());
         new.sse_state.data.copy_from_slice(&self.sse_state.data[..]);
         new.blocked_signals.store(self.blocked_signals.load(Ordering::Acquire), Ordering::Release);
+        *new.alt_sigstack.lock() = *self.alt_sigstack.lock();
+
+        Ok(new)
+    }
+
+    pub fn execed(&self, new_process: Arc<Process>, entry_point: VirtAddr, user_frame: Option<crate::TrapFrame>, id: TID) -> Result<Self, TaskError> {
+        let mut new = Self::new(entry_point, user_frame, new_process, id)?;
+
+        new.set_fs(self.get_fs());
+        new.sse_state.data.copy_from_slice(&self.sse_state.data[..]);
+        new.blocked_signals.store(self.blocked_signals.load(Ordering::Acquire), Ordering::Release);
+        new.pending_signals.store(self.pending_signals.load(Ordering::Acquire), Ordering::Release);
 
         Ok(new)
     }
@@ -457,7 +521,7 @@ impl Drop for Thread {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
+pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame, from_syscall: bool) {
     unsafe { crate::enable_interrupts(); }
 
     #[derive(Debug, PartialEq)]
@@ -502,8 +566,8 @@ pub extern "C" fn TASK_before_usermode(frame: *mut crate::TrapFrame) {
             PendingAction::Exit => manager::exit_thread(0),
             PendingAction::Stop => scheduler::yield_task(),
             PendingAction::Signal(signum) => {
-                let frame = unsafe { &*frame };
-                signal::handle_signal(frame, signum);
+                let frame = unsafe { &mut *frame };
+                signal::handle_signal(frame, signum, from_syscall);
             }
         }
     }

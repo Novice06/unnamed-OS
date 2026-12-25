@@ -94,6 +94,10 @@ void kmain_continue()
     LAPIC_lock_timer();
     enable_interrupts();
 
+    extern void EXCEPTION_handler(TrapFrame* frame);
+    for (size_t i = 0; i < 32; i++) ISR_registerNewHandler(i, EXCEPTION_handler);
+    
+
     kernel_ready = true;
     LAPIC_unlock_timer();
 

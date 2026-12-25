@@ -77,7 +77,7 @@ impl PipeConnector {
             let mut pipe = self.pipe.lock();
 
             if !pipe.reader_is_open {
-                task::signal::raise_signal(13); // sigpipe
+                task::signal::raise_signal(task::signal::SIGPIPE); // sigpipe
                 return Err(IpcError::BrokenPipe);
             }
 

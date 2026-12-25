@@ -49,19 +49,6 @@ pub enum Reason {
     SIBLINGS,
 }
 
-const SIG_DFL: u64 = 0;
-const SIG_IGN: u64 = 1;
-
-pub const SIGFLAG_NOCLDSTOP: u64   = 1 << 0;
-pub const SIGFLAG_NOCLDWAIT: u64   = 1 << 1;
-pub const SIGFLAG_NODEFER: u64     = 1 << 2;
-pub const SIGFLAG_RESETHAND: u64   = 1 << 3;
-pub const SIGFLAG_ONSTACK: u64     = 1 << 4;
-pub const SIGFLAG_FORCEDFL: u64    = 1 << 5;    // force default action no matter what
-pub const SIGFLAG_RESTART: u64     = 1 << 6;   // if the task is waiting in an uninterruptible state dont interrupt it
-pub const SIGFLAG_SIGINFO: u64     = 1 << 7;    // non relevant flag for the kernel because we always give the user all the infos
-pub const SIGFLAG_RESTORER: u64         = 1 << 8;    // same as the above 
-
 #[derive(Clone, Copy)]
 pub struct SigHandler { 
     pub handler: u64, 
@@ -258,7 +245,7 @@ impl Process {
     pub fn reset_sighand_on_exec(&self) {
         for action in self.signals.lock().actions.iter_mut() {
             if let Some(handler) = action 
-                && handler.handler == SIG_IGN
+                && handler.handler == signal::SIG_IGN
             {
                 continue;
             }

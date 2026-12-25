@@ -629,14 +629,14 @@ impl From<SigAction> for task::SigHandler {
     fn from(value: SigAction) -> Self {
         let mut flags = 0;
 
-        if value.sa_flags & SA_NOCLDSTOP != 0 { flags |= task::SIGFLAG_NOCLDSTOP; }
-        if value.sa_flags & SA_NOCLDWAIT != 0 { flags |= task::SIGFLAG_NOCLDWAIT; }
-        if value.sa_flags & SA_NODEFER != 0 { flags |= task::SIGFLAG_NODEFER; }
-        if value.sa_flags & SA_RESETHAND != 0 { flags |= task::SIGFLAG_RESETHAND; }
-        if value.sa_flags & SA_ONSTACK != 0 { flags |= task::SIGFLAG_ONSTACK; }
-        if value.sa_flags & SA_RESTART != 0 { flags |= task::SIGFLAG_RESTART; }
-        if value.sa_flags & SA_SIGINFO != 0 { flags |= task::SIGFLAG_SIGINFO; }
-        if value.sa_flags & SA_RESTORER != 0 { flags |= task::SIGFLAG_RESTORER; }
+        if value.sa_flags & SA_NOCLDSTOP != 0 { flags |= task::signal::SIGFLAG_NOCLDSTOP; }
+        if value.sa_flags & SA_NOCLDWAIT != 0 { flags |= task::signal::SIGFLAG_NOCLDWAIT; }
+        if value.sa_flags & SA_NODEFER != 0 { flags |= task::signal::SIGFLAG_NODEFER; }
+        if value.sa_flags & SA_RESETHAND != 0 { flags |= task::signal::SIGFLAG_RESETHAND; }
+        if value.sa_flags & SA_ONSTACK != 0 { flags |= task::signal::SIGFLAG_ONSTACK; }
+        if value.sa_flags & SA_RESTART != 0 { flags |= task::signal::SIGFLAG_RESTART; }
+        if value.sa_flags & SA_SIGINFO != 0 { flags |= task::signal::SIGFLAG_SIGINFO; }
+        if value.sa_flags & SA_RESTORER != 0 { flags |= task::signal::SIGFLAG_RESTORER; }
 
         Self {
             handler: value.sa_handler,
@@ -651,14 +651,14 @@ impl From<task::SigHandler> for SigAction {
     fn from(value: task::SigHandler) -> Self {
         let mut flags = 0;
 
-        if value.flags & task::SIGFLAG_NOCLDSTOP != 0 { flags |= SA_NOCLDSTOP; }
-        if value.flags & task::SIGFLAG_NOCLDWAIT != 0 { flags |= SA_NOCLDWAIT; }
-        if value.flags & task::SIGFLAG_NODEFER != 0 { flags |= SA_NODEFER; }
-        if value.flags & task::SIGFLAG_RESETHAND != 0 { flags |= SA_RESETHAND; }
-        if value.flags & task::SIGFLAG_ONSTACK != 0 { flags |= SA_ONSTACK; }
-        if value.flags & task::SIGFLAG_RESTART != 0 { flags |= SA_RESTART; }
-        if value.flags & task::SIGFLAG_SIGINFO != 0 { flags |= SA_SIGINFO; }
-        if value.flags & task::SIGFLAG_RESTORER != 0 { flags |= SA_RESTORER; } 
+        if value.flags & task::signal::SIGFLAG_NOCLDSTOP != 0 { flags |= SA_NOCLDSTOP; }
+        if value.flags & task::signal::SIGFLAG_NOCLDWAIT != 0 { flags |= SA_NOCLDWAIT; }
+        if value.flags & task::signal::SIGFLAG_NODEFER != 0 { flags |= SA_NODEFER; }
+        if value.flags & task::signal::SIGFLAG_RESETHAND != 0 { flags |= SA_RESETHAND; }
+        if value.flags & task::signal::SIGFLAG_ONSTACK != 0 { flags |= SA_ONSTACK; }
+        if value.flags & task::signal::SIGFLAG_RESTART != 0 { flags |= SA_RESTART; }
+        if value.flags & task::signal::SIGFLAG_SIGINFO != 0 { flags |= SA_SIGINFO; }
+        if value.flags & task::signal::SIGFLAG_RESTORER != 0 { flags |= SA_RESTORER; } 
 
         Self {
             sa_handler: value.handler,

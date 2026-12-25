@@ -4,6 +4,38 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{lock::crit_sec::CriticalGuard, smp::CpuInfo, task::{Process, manager, scheduler}};
 
+pub const SIGHUP: usize = 1;
+pub const SIGINT: usize = 2;
+pub const SIGQUIT: usize = 3;
+pub const SIGILL: usize = 4;
+pub const SIGTRAP: usize = 5;
+pub const SIGABRT: usize = 6;
+pub const SIGBUS: usize = 7;
+pub const SIGFPE: usize = 8;
+pub const SIGKILL: usize = 9;
+pub const SIGUSR1: usize = 10;
+pub const SIGSEGV: usize = 11;
+pub const SIGUSR2: usize = 12;
+pub const SIGPIPE: usize = 13;
+pub const SIGALRM: usize = 14;
+pub const SIGTERM: usize = 15;
+pub const SIGSTKFLT: usize = 16;
+pub const SIGCHLD: usize = 17;
+pub const SIGCONT: usize = 18;
+pub const SIGSTOP: usize = 19;
+pub const SIGTSTP: usize = 20;
+pub const SIGTTIN: usize = 21;
+pub const SIGTTOU: usize = 22;
+pub const SIGURG: usize = 23;
+pub const SIGXCPU: usize = 24;
+pub const SIGXFSZ: usize = 25;
+pub const SIGVTALRM: usize = 26;
+pub const SIGPROF: usize = 27;
+pub const SIGWINCH: usize = 28;
+pub const SIGIO: usize = 29;
+pub const SIGPWR: usize = 30;
+pub const SIGSYS: usize = 31;
+
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq)]
 enum DefaultSignalAction {
@@ -49,6 +81,19 @@ const DEFAULT_SIGNAL_ACTION: [DefaultSignalAction; 32] = [
     DefaultSignalAction::Core, // 31, SIGSYS, Core
 ];
 
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
+pub const SIGFLAG_NOCLDSTOP: u64   = 1 << 0;
+pub const SIGFLAG_NOCLDWAIT: u64   = 1 << 1;
+pub const SIGFLAG_NODEFER: u64     = 1 << 2;
+pub const SIGFLAG_RESETHAND: u64   = 1 << 3;
+pub const SIGFLAG_ONSTACK: u64     = 1 << 4;
+pub const SIGFLAG_FORCEDFL: u64    = 1 << 5;    // force default action no matter what
+pub const SIGFLAG_RESTART: u64     = 1 << 6;   // if the task is waiting in an uninterruptible state dont interrupt it
+pub const SIGFLAG_SIGINFO: u64     = 1 << 7;    // non relevant flag for the kernel because we always give the user all the infos
+pub const SIGFLAG_RESTORER: u64         = 1 << 8;    // same as the above 
+
 pub fn send_signal(proc: &Arc<Process>, signum: usize) {
     if signum > 31 { return; }
 
@@ -84,7 +129,7 @@ pub fn send_signal(proc: &Arc<Process>, signum: usize) {
 
     // ignored signals dont need to be sent !
     if let Some(action) = proc.signals.lock().actions[signum]
-        && action.handler == super::SIG_IGN
+        && action.handler == SIG_IGN
     {
         return;
     } else if DEFAULT_SIGNAL_ACTION[signum] == DefaultSignalAction::Ign {
@@ -149,7 +194,7 @@ pub fn raise_signal(signum: usize) {
 
     // ignored signals dont need to be sent !
     if let Some(action) = current_thread.process.signals.lock().actions[signum]
-        && action.handler == super::SIG_IGN
+        && action.handler == SIG_IGN
     {
         return;
     } else if DEFAULT_SIGNAL_ACTION[signum] == DefaultSignalAction::Ign {
@@ -332,26 +377,26 @@ pub fn handle_signal(frame: &mut crate::TrapFrame, signum: usize, from_syscall: 
 
     let action = current_thread.process.signals.lock().actions[signum];
     if let Some(handler) = action
-        && handler.handler != super::SIG_DFL
-        && (handler.flags & super::SIGFLAG_FORCEDFL) == 0
+        && handler.handler != SIG_DFL
+        && (handler.flags & SIGFLAG_FORCEDFL) == 0
     {
-        if handler.handler == super::SIG_IGN {
+        if handler.handler == SIG_IGN {
             return;
         }
 
         if from_syscall 
             && frame.rax == crate::syscall::Errno::EINTR.to_ret() as u64
-            && (handler.flags & super::SIGFLAG_RESTART) != 0 
+            && (handler.flags & SIGFLAG_RESTART) != 0 
         {
             frame.rax = frame.error;   // restoring original rax
             frame.rip -= 2; // rewind bytes instruction back (both syscall and int 0x80 are 2bytes size in x86_64)
         }
 
-        if (handler.flags & super::SIGFLAG_RESETHAND) != 0 {
+        if (handler.flags & SIGFLAG_RESETHAND) != 0 {
             current_thread.process.signals.lock().actions[signum] = None;
         }
 
-        let sig_self_mask = if (handler.flags & super::SIGFLAG_NODEFER) == 0 {
+        let sig_self_mask = if (handler.flags & SIGFLAG_NODEFER) == 0 {
             1u64 << signum
         } else {
             0
@@ -360,7 +405,7 @@ pub fn handle_signal(frame: &mut crate::TrapFrame, signum: usize, from_syscall: 
 
         let default_sp = frame.rsp - 128; // we dont touch the red zone (which is 128bytes according to sysV abi)
         let stack_ptr = if let Some(alt_stack) = &mut *current_thread.alt_sigstack.lock() {
-            if (handler.flags & super::SIGFLAG_ONSTACK) != 0 
+            if (handler.flags & SIGFLAG_ONSTACK) != 0 
                 && (alt_stack.flags & super::SIGSTACK_DISABLE) == 0 // and not disabled
                 && (alt_stack.flags & super::SIGSTACK_ONSTACK) == 0
             {

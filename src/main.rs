@@ -12,6 +12,7 @@ pub mod vfs;
 pub mod syscall;
 pub mod drivers;
 pub mod ipc;
+pub mod exception;
 
 use core::panic::PanicInfo;
 

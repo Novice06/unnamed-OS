@@ -6,7 +6,7 @@ use core::{cell::UnsafeCell, sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Atom
 
 use alloc::{sync::{Arc, Weak}, vec::Vec};
 
-use crate::{CpuInfo, lock::{crit_sec::CriticalGuard, mutex::Mutex, spinlock::SpinLockIrqSave}, mm::{MEM_get_kernel_addresspace, PhyAddr, VirtAddr, get_hhdm, physical::PHYSICAL_MEMORY_ALLOCATOR, virtual_area::AddressSpace}, task::{ scheduler::{thread_start}}, vfs::Vnode};
+use crate::{CpuInfo, lock::{crit_sec::CriticalGuard, mutex::Mutex, rwlock::RwLock, spinlock::SpinLockIrqSave}, mm::{MEM_get_kernel_addresspace, PhyAddr, VirtAddr, get_hhdm, physical::PHYSICAL_MEMORY_ALLOCATOR, virtual_area::AddressSpace}, task::scheduler::thread_start, vfs::Vnode};
 
 unsafe extern "C" {
     fn context_switch(cr3: u64, old_rsp_ptr: *mut u64, new_rsp: u64);
@@ -102,7 +102,7 @@ pub struct Process {
     pub ppid: AtomicUsize,
     state: AtomicU8,
     pub signals: SpinLockIrqSave<Signal>,
-    pub addr_space: Mutex<AddressSpace>,
+    pub addr_space: RwLock<AddressSpace>,
     cr3: PhyAddr,
     children: SpinLockIrqSave<Vec<Arc<Process>>>,
     threads: SpinLockIrqSave<Vec<Weak<Thread>>>,
@@ -124,7 +124,7 @@ impl Process {
             ppid: AtomicUsize::new(0),
             state: AtomicU8::new(ProcessState::Alive as u8),
             signals: SpinLockIrqSave::new(Signal::new()),
-            addr_space: Mutex::new(AddressSpace::new(VirtAddr(pml4))),
+            addr_space: RwLock::new(AddressSpace::new(VirtAddr(pml4))),
             cr3: PhyAddr(kernel_cr3),
             children: SpinLockIrqSave::new(Vec::new()),
             threads: SpinLockIrqSave::new(Vec::new()),
@@ -155,7 +155,7 @@ impl Process {
             ppid: AtomicUsize::new(pid),
             state: AtomicU8::new(ProcessState::Alive as u8),
             signals: SpinLockIrqSave::new(Signal::new()),
-            addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
+            addr_space: RwLock::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
             threads: SpinLockIrqSave::new(Vec::new()),
@@ -187,7 +187,7 @@ impl Process {
             ppid: AtomicUsize::new(self.pid),
             state: AtomicU8::new(ProcessState::Alive as u8),
             signals: SpinLockIrqSave::new(Signal::new()),
-            addr_space: Mutex::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
+            addr_space: RwLock::new(AddressSpace::new(VirtAddr(new_cr3.0 + get_hhdm()))),
             cr3: new_cr3,
             children: SpinLockIrqSave::new(Vec::new()),
             threads: SpinLockIrqSave::new(Vec::new()),
@@ -197,7 +197,7 @@ impl Process {
         };
 
         // stuff inherited from the parent
-        AddressSpace::clone(&*self.addr_space.lock(), &mut *child.addr_space.lock());
+        AddressSpace::clone(&*self.addr_space.read(), &mut *child.addr_space.write());
         child.signals.lock().actions = self.signals.lock().actions;
 
         for (idx, resource) in self.resources.lock().iter().enumerate() {
@@ -273,7 +273,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.addr_space.try_lock().expect("impossible !!").clean();
+        self.addr_space.try_write().expect("impossible !!").clean();
         PHYSICAL_MEMORY_ALLOCATOR.lock().free_page(self.cr3);
         // crate::info!("process id: {} is dying !!", self.pid);
     }

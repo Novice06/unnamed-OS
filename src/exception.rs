@@ -1,6 +1,6 @@
-use core::sync::atomic::Ordering;
+use core::{sync::atomic::Ordering};
 
-use crate::{lock::crit_sec::CriticalGuard, smp::CpuInfo, task::signal};
+use crate::{lock::crit_sec::{CriticalGuard, NonCriticalGuard}, mm::{VirtAddr, paging, virtual_area::VirtualArea}, smp::CpuInfo, task::{self, manager::request_group_exit, signal}};
 
 fn exception_name(vector: usize) -> &'static str {
     match vector {
@@ -128,9 +128,23 @@ const DEFAULT_EXCEPTION_ACTIONS: [ExceptionAction; 32] = [
     ExceptionAction::Panic,
 ];
 
+type ExceptionFn = fn(frame: &crate::TrapFrame);
+static EXCEPTION_HANDLER: [Option<ExceptionFn>; 32] = {
+    let mut table: [Option<ExceptionFn>; 32] = [None; 32];
+
+    table[14] = Some(pagefault_handler);
+
+    table
+};
+
 #[unsafe(no_mangle)]
 extern "C" fn EXCEPTION_handler(frame: *mut crate::TrapFrame) {
     let frame = unsafe { &mut *frame };
+
+    if let Some(Some(action)) = EXCEPTION_HANDLER.get(frame.interrupt as usize) {
+        action(frame);
+        return;
+    }
 
     if (frame.cs & 3) != 3 {    // this means the exception came from the kernel
         panic!(
@@ -146,7 +160,7 @@ extern "C" fn EXCEPTION_handler(frame: *mut crate::TrapFrame) {
         match action {
             ExceptionAction::Panic => panic!(
                 "Kernel exception: {} !!\n\
-                Frame: {:x?}\n\
+                Frame: {:#x?}\n\
                 KERNEL PANIC !!",
                 exception_name(frame.interrupt as usize),
                 frame
@@ -164,8 +178,210 @@ extern "C" fn EXCEPTION_handler(frame: *mut crate::TrapFrame) {
                     handler.flags |= signal::SIGFLAG_FORCEDFL; // if the signal is being ignored force default action
                 }
 
-                signal::raise_signal(*signum);
+                NonCriticalGuard::with(|| signal::raise_signal(*signum));
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PageFaultError(pub u64);
+
+impl PageFaultError {
+    pub const PRESENT: u64 = 1 << 0;
+    pub const WRITE: u64 = 1 << 1;
+    pub const USER: u64 = 1 << 2;
+    pub const RESERVED_WRITE: u64 = 1 << 3;
+    pub const INSTRUCTION_FETCH: u64 = 1 << 4;
+    pub const PROTECTION_KEY: u64 = 1 << 5;
+    pub const SHADOW_STACK: u64 = 1 << 6;
+
+    #[inline]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_present(self) -> bool {
+        (self.0 & Self::PRESENT) != 0
+    }
+
+    #[inline]
+    pub const fn is_write(self) -> bool {
+        (self.0 & Self::WRITE) != 0
+    }
+
+    #[inline]
+    pub const fn is_user(self) -> bool {
+        (self.0 & Self::USER) != 0
+    }
+
+    #[inline]
+    pub const fn is_reserved(self) -> bool {
+        (self.0 & Self::RESERVED_WRITE) != 0
+    }
+
+    #[inline]
+    pub const fn is_exec(self) -> bool {
+        (self.0 & Self::INSTRUCTION_FETCH) != 0
+    }
+
+    #[inline]
+    pub const fn is_protection_key(self) -> bool {
+        (self.0 & Self::PROTECTION_KEY) != 0
+    }
+
+    #[inline]
+    pub const fn is_shadow_stack(self) -> bool {
+        (self.0 & Self::SHADOW_STACK) != 0
+    }
+}
+
+impl core::fmt::Debug for PageFaultError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "PageFaultError({:#x}: {} {} {} {}{}{}{})",
+            self.0,
+            if self.is_present() { "PROT" } else { "NOT_PRESENT" },
+            if self.is_write() { "WRITE" } else { "READ" },
+            if self.is_user() { "USER" } else { "KERNEL" },
+            if self.is_exec() { "EXEC" } else { "DATA" },
+            if self.is_reserved() { " RSVD" } else { "" },
+            if self.is_protection_key() { " PK" } else { "" },
+            if self.is_shadow_stack() { " SS" } else { "" },
+        )
+    }
+}
+
+fn pagefault_handler(frame: &crate::TrapFrame) {
+    let faulty_addr: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, cr2",
+            out(reg) faulty_addr,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+
+    let _guard = NonCriticalGuard::enter(); // making sure interrupt are enabled
+
+    let current_thread = CriticalGuard::with(|| {
+        CpuInfo::get_current().current_thread.as_ref().unwrap().clone()
+    });
+    let err = PageFaultError::new(frame.error);
+
+    if err.is_reserved() {
+        panic!(
+            "Reserved bit set in page table!\nFrame: {:x?}\nError: {:?}\nCR2: {:#x}",
+            frame, err, faulty_addr
+        );
+    }
+
+    if err.is_user() && faulty_addr >= 0xFFFF_8000_0000_0000 {
+        let _ = request_group_exit(     // any mere attempt to access kernelspace from user mode will be punished by DEATH !!
+            &current_thread.process,
+            task::Reason::SIGNAL(task::signal::SIGSEGV, true),
+        );
+        return;
+    }
+
+    if faulty_addr >= 0xFFFF_8000_0000_0000 {
+        panic!(
+            "Kernel exception: {} !!\nFrame: {:x?}\nError: {:?}\nCR2: {:#x}",
+            exception_name(frame.interrupt as usize),
+            frame,
+            err,
+            faulty_addr
+        );
+    }
+
+    let resolved = {
+        let addr_space = current_thread.process.addr_space.read_priority();
+
+        if let Some(area) = addr_space.find(VirtAddr(faulty_addr)) {
+            if err.is_present() 
+                && err.is_write()
+                && area.can_write()
+            {
+                match paging::resolve_cow_page(addr_space.pml4, VirtAddr(faulty_addr), &addr_space.page_table_lock) {
+                    paging::CowResult::Resolved => true,
+                    paging::CowResult::NotCow => true,  // maybe it was resolved on another cpu...
+                    paging::CowResult::OutOfMemory => {
+                        let _ = request_group_exit(
+                            &current_thread.process,
+                            task::Reason::SIGNAL(task::signal::SIGKILL, true), // SIGKILL (OOM)
+                        );
+                        return;
+                    }
+                }
+            } else if !err.is_present() {
+                // demand paging !!
+                if paging::alloc_pages_low(
+                    addr_space.pml4, 
+                    area.start, 
+                    area.pages,
+                    VirtualArea::to_paging_flags(area.flags),
+                    &addr_space.page_table_lock
+                ).is_err() 
+                {
+                    if err.is_user() {
+                        let _ = request_group_exit(
+                            &current_thread.process,
+                            task::Reason::SIGNAL(task::signal::SIGKILL, true), // SIGKILL (OOM)
+                        );
+                        return;
+                    }
+
+                    // this is not optimal !! at all
+                    panic!(
+                        "Kernel exception: {} !!\nFrame: {:#x?}\nError: {:?}\nCR2: {:#x}",
+                        exception_name(frame.interrupt as usize),
+                        frame,
+                        err,
+                        faulty_addr
+                    );
+                }
+
+                true
+            } else {
+                // other error
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if resolved {
+        return;
+    }
+
+    if err.is_user() {
+        let signum = task::signal::SIGSEGV;
+        current_thread
+            .blocked_signals
+            .fetch_and(!(1 << signum), Ordering::AcqRel);
+
+        if let Some(Some(handler)) = current_thread.process.signals.lock().actions.get_mut(signum)
+            && handler.handler == signal::SIG_IGN
+        {
+            handler.flags |= signal::SIGFLAG_FORCEDFL;
+        }
+
+        signal::raise_signal(signum);
+    } else {
+        panic!(
+            "Kernel exception: {} !!\nFrame: {:#x?}\nError: {:?}\nCR2: {:#x}",
+            exception_name(frame.interrupt as usize),
+            frame,
+            err,
+            faulty_addr
+        );
     }
 }

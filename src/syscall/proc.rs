@@ -315,7 +315,7 @@ pub fn sys_execve(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<
 
             current_process.reset_sighand_on_exec();
             current_process.close_cloexec_res();
-            AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.lock());
+            AddressSpace::clone(&tmp_addr_space, &mut *current_process.addr_space.write());
 
             let stack_top = build_new_stack(path, stack_area.end(), elf, argv, envp);
             (elf.entry, VirtAddr(stack_top))

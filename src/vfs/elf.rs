@@ -161,7 +161,7 @@ pub fn load_in(addr_space: &mut AddressSpace, file: Arc<dyn Vnode>) -> Result<Lo
             pheader.to_vm_flags()
         ).ok_or(ElfError::InvalidProgramHeader)?;
 
-        addr_space.insert(area).ok_or(ElfError::InvalidHeader)?;
+        addr_space.insert_mapped(area).ok_or(ElfError::InvalidHeader)?;
 
         let mut copied = 0u64;
         let mut buffer = [0u8; 0x1000];

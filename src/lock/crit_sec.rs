@@ -33,3 +33,37 @@ impl Drop for CriticalGuard {
         }
     }
 }
+
+pub struct NonCriticalGuard {
+    were_enabled: bool,
+}
+
+impl NonCriticalGuard {
+    pub fn enter() -> Self {
+        let were_enabled = unsafe {
+            let rflags = get_rflags();
+
+            enable_interrupts();
+
+            (rflags & (1 << 9)) != 0
+        };
+
+        Self { were_enabled }
+    }
+
+    pub fn with<F, T>(critical: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        let _guard = Self::enter();
+        critical()
+    }
+}
+
+impl Drop for NonCriticalGuard {
+    fn drop(&mut self) {
+        if !self.were_enabled {
+            unsafe { disable_interrupts() };
+        }
+    }
+}

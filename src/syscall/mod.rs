@@ -205,7 +205,7 @@ pub fn access_ok(ptr: u64, len: u64) -> bool {
 pub fn copy_from_user(dst: *mut u8, src_user: u64, len: usize) -> Result<(), Errno> {
 
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
-    let addr_space = current_process.addr_space.lock();
+    let addr_space = current_process.addr_space.read();
 
     if !access_ok(src_user, len as u64) {
         return Err(Errno::EFAULT);
@@ -238,7 +238,7 @@ pub fn copy_from_user(dst: *mut u8, src_user: u64, len: usize) -> Result<(), Err
 
 pub fn copy_to_user(dest_user: u64, src: *const u8, len: usize) -> Result<(), Errno> {
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
-    let addr_space = current_process.addr_space.lock();
+    let addr_space = current_process.addr_space.read();
 
     if !access_ok(dest_user, len as u64) {
         return Err(Errno::EFAULT);
@@ -273,7 +273,7 @@ pub fn copy_to_user(dest_user: u64, src: *const u8, len: usize) -> Result<(), Er
 
 fn copy_string_from_user(src_user: u64, max_len: u64) -> Result<String, Errno> {
     let current_process = CriticalGuard::with(|| CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone());
-    let addr_space = current_process.addr_space.lock();
+    let addr_space = current_process.addr_space.read();
 
     let mut s = Vec::new();
     let mut bytes_read = 0u64;

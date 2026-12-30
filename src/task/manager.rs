@@ -181,7 +181,7 @@ pub fn exit_thread(code: i32) -> ! {
 
             // should put this in dedicated function
             this_process.close_resource();
-            this_process.addr_space.lock().clean();
+            this_process.addr_space.write().clean();
 
             let (code, signum, core) = if let Some(reason) = &this_process.signals.lock().group_exit {
                 match reason {

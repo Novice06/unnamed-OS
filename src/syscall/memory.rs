@@ -55,7 +55,7 @@ pub fn sys_mmap(
     let current_process = CriticalGuard::with(|| {
         CpuInfo::get_current().current_thread.as_ref().unwrap().process.clone()
     });
-    let mut addr_space = current_process.addr_space.lock();
+    let mut addr_space = current_process.addr_space.write();
 
     if is_fixed || is_noreplace {
         let start = addr.ok_or(Errno::EINVAL)?;

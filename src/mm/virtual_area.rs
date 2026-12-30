@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::mm::{self, VirtAddr, paging};
+use crate::{lock::spinlock::SpinLockIrqSave, mm::{VirtAddr, paging}};
 
 const PAGE_SIZE: u64 = 0x1000;
 pub const USER_SPACE_START: u64 = 0x0000000000400000;
@@ -85,6 +85,7 @@ impl VirtualArea {
 pub struct AddressSpace {
     pub areas: Vec<VirtualArea>,
     pub pml4: VirtAddr,
+    pub page_table_lock: SpinLockIrqSave<()>
 }
 
 
@@ -93,6 +94,7 @@ impl AddressSpace {
         Self {
             areas: Vec::new(),
             pml4,
+            page_table_lock: SpinLockIrqSave::new(())
         }
     }
 
@@ -100,8 +102,60 @@ impl AddressSpace {
         self.areas.iter().find(|area| area.contains(addr))
     }
 
-    pub fn find_mut(&mut self, addr: VirtAddr) -> Option<&mut VirtualArea> {
+    fn find_mut(&mut self, addr: VirtAddr) -> Option<&mut VirtualArea> {
         self.areas.iter_mut().find(|area| area.contains(addr))
+    }
+
+    pub fn insert_mapped(&mut self, area: VirtualArea) -> bool {
+        let size = match area.pages.checked_mul(PAGE_SIZE) {
+            Some(size) => size,
+            None => return false,
+        };
+
+        let end = match area.start.0.checked_add(size) {
+            Some(end) => end,
+            None => return false,
+        };
+
+        if area.pages == 0
+            || area.start.0 < USER_SPACE_START
+            || area.start.0 % PAGE_SIZE != 0
+            || end > USER_SPACE_END
+        {
+            return false;
+        }
+
+        let index = self.areas.partition_point(
+            |current| current.start.0 < area.start.0
+        );
+
+        if index > 0 {
+            let previous = &self.areas[index - 1];
+
+            if previous.end().0 > area.start.0 {
+                return false;
+            }
+        }
+
+        if index < self.areas.len() {
+            let next = &self.areas[index];
+
+            if end > next.start.0 {
+                return false;
+            }
+        }
+
+        self.areas.insert(index, area);
+
+        paging::alloc_pages_low(
+            self.pml4, 
+            area.start, 
+            area.pages,
+            VirtualArea::to_paging_flags(area.flags),
+            &self.page_table_lock
+        )
+        .expect("virtual_are insert failed !!");
+        true
     }
 
     pub fn insert(&mut self, area: VirtualArea) -> bool {
@@ -145,7 +199,6 @@ impl AddressSpace {
 
         self.areas.insert(index, area);
 
-        paging::alloc_pages_low(self.pml4, area.start, area.pages, VirtualArea::to_paging_flags(area.flags)).expect("virtual_are insert failed !!");
         true
     }
 
@@ -156,7 +209,12 @@ impl AddressSpace {
 
         let removed = self.areas.remove(index);
 
-        paging::dealloc_pages_low(self.pml4, removed.start, removed.pages as usize).ok()?;
+        paging::dealloc_pages_low(
+            self.pml4, 
+            removed.start, 
+            removed.pages as usize,
+            &self.page_table_lock
+        ).ok()?;
 
         Some(removed)
     }
@@ -185,7 +243,12 @@ impl AddressSpace {
             let overlap_end = vma_end.min(req_end);
             let overlap_pages = ((overlap_end - overlap_start) / 0x1000) as usize;
 
-            paging::dealloc_pages_low(self.pml4, VirtAddr(overlap_start), overlap_pages).unwrap();
+            paging::dealloc_pages_low(
+                self.pml4, 
+                VirtAddr(overlap_start), 
+                overlap_pages,
+                &self.page_table_lock
+            ).unwrap();
 
             // shrinking the area to the left
             if vma_start < overlap_start {
@@ -205,7 +268,12 @@ impl AddressSpace {
 
     pub fn clean(&mut self) {
         while let Some(removed) = self.areas.pop() {
-            let _ = paging::dealloc_pages_low(self.pml4, removed.start, removed.pages as usize);
+            let _ = paging::dealloc_pages_low(
+                self.pml4, 
+                removed.start, 
+                removed.pages as usize,
+                &self.page_table_lock
+            );
         }
     }
 
@@ -245,24 +313,32 @@ impl AddressSpace {
 
     pub fn clone(src: &Self, dest: &mut Self) {
         dest.clean();
-        let hhdm = mm::get_hhdm();
+        // let hhdm = mm::get_hhdm();
 
         for area in &src.areas {
             dest.insert(*area);
 
-            for addr in (area.start.0..area.end().0).step_by(PAGE_SIZE as usize) {
-                let Some(src_addr) = paging::get_physical(src.pml4, VirtAddr(addr)) else {
-                    continue;
-                };
-                let dest_addr = paging::get_physical(dest.pml4, VirtAddr(addr)).unwrap();
+            // for addr in (area.start.0..area.end().0).step_by(PAGE_SIZE as usize) {
+            //     let Some(src_addr) = paging::get_physical(src.pml4, VirtAddr(addr)) else {
+            //         continue;
+            //     };
+            //     let dest_addr = paging::get_physical(dest.pml4, VirtAddr(addr)).unwrap();
 
-                unsafe {
-                    let src_addr = (src_addr.0 + hhdm) as *mut u8;
-                    let dest_addr = (dest_addr.0 + hhdm) as *mut u8;
+            //     unsafe {
+            //         let src_addr = (src_addr.0 + hhdm) as *mut u8;
+            //         let dest_addr = (dest_addr.0 + hhdm) as *mut u8;
 
-                    core::ptr::copy_nonoverlapping(src_addr, dest_addr, PAGE_SIZE as usize);
-                }
-            }
+            //         core::ptr::copy_nonoverlapping(src_addr, dest_addr, PAGE_SIZE as usize);
+            //     }
+            // }
+
+            let _ = paging::clone_range_cow(
+                src.pml4, 
+                dest.pml4, area.start, 
+                area.pages as usize, 
+                &src.page_table_lock, 
+                &dest.page_table_lock
+            );
         }
     }
 

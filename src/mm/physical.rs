@@ -1,5 +1,5 @@
 use core::{panic, sync::atomic::Ordering};
-use crate::{info, lock::spinlock::SpinLockIrqSave, mm::PhyAddr};
+use crate::{info, lock::spinlock::SpinLockIrqSave, mm::{HHDM_OFFSET, PhyAddr}};
 use super::LimineMemMapEntry;
 
 struct Bitmap {
@@ -195,6 +195,7 @@ impl FreeList {
 pub struct PhysMemAllocator {
     bitmap: Option<Bitmap>,
     free_list: Option<FreeList>,
+    refcounts: Option<&'static mut [u32]>,
     total_pages: u32,
     free_pages: u32,
     used_pages: u32,
@@ -205,6 +206,7 @@ impl PhysMemAllocator {
         Self {
             bitmap: None,
             free_list: None,
+            refcounts: None,
             total_pages: 0,
             free_pages: 0,
             used_pages: 0,
@@ -226,6 +228,13 @@ impl PhysMemAllocator {
                 bitmap.set(Bitmap::addr_to_index(addr.0)); // set this page as used
                 self.free_list = Some(free_list);   // put the list back before returning.
 
+                // increase ref count
+                let refcounts = self.refcounts.as_mut().unwrap();
+                let ref_index = (addr.0 >> 12) as usize;
+
+                if refcounts[ref_index] != 0 { panic!("allocated a new frame but reference is not 0") }
+                refcounts[ref_index] = 1;
+
                 return Some(addr);
             }
 
@@ -246,7 +255,16 @@ impl PhysMemAllocator {
             self.used_pages += 1;
             self.free_pages -= 1;
 
-            Some(PhyAddr(Bitmap::index_to_addr(index)))
+            let addr = PhyAddr(Bitmap::index_to_addr(index));
+
+            // increase ref count
+            let refcounts = self.refcounts.as_mut().unwrap();
+            let ref_index = (addr.0 >> 12) as usize;
+            
+            if refcounts[ref_index] != 0 { panic!("allocated a new frame but reference is not 0") }
+            refcounts[ref_index] = 1;
+
+            Some(addr)
         } else {
             None
         }
@@ -254,6 +272,14 @@ impl PhysMemAllocator {
     }
 
     pub fn free_page(&mut self, addr: PhyAddr) {
+        // decrease ref count
+        let refcounts = self.refcounts.as_mut().unwrap();
+        let ref_index = (addr.0 >> 12) as usize;
+
+        refcounts[ref_index] = refcounts[ref_index].saturating_sub(1);
+        if refcounts[ref_index] != 0 { return; }    // the frame is still in use
+        
+
         let bitmap = self.bitmap.as_mut().unwrap();
 
         if !bitmap.is_used(Bitmap::addr_to_index(addr.0)) {
@@ -268,6 +294,33 @@ impl PhysMemAllocator {
 
         self.free_pages += 1;
         self.used_pages -= 1;
+    }
+
+    pub fn realloc_page(&mut self, addr: PhyAddr) {
+        // increase ref count
+        let refcounts = self.refcounts.as_mut().unwrap();
+        let ref_index = (addr.0 >> 12) as usize;
+
+        refcounts[ref_index] = refcounts[ref_index].checked_add(1).expect("to much reference to this frame");
+    }
+
+    pub fn make_page_unique(&mut self, addr: PhyAddr) -> Option<PhyAddr> {
+        let refcounts = self.refcounts.as_mut().unwrap();
+        let ref_index = (addr.0 >> 12) as usize;
+
+        if refcounts[ref_index] == 1 { return Some(addr); }
+
+        let new_page = self.alloc_page()?;
+
+        unsafe {
+            let hhdm = HHDM_OFFSET.load(Ordering::Relaxed);
+            let src = ((addr.0 & !0xFFF) + hhdm) as *const u8;
+            let dst = (new_page.0 + hhdm) as *mut u8;
+
+            core::ptr::copy_nonoverlapping(src, dst, 0x1000);
+        }
+
+        Some(new_page)
     }
 
     pub fn reclaim(&mut self, regions: &[LimineMemMapEntry], etype: u64) {
@@ -299,7 +352,6 @@ pub fn init(memory_size: u32, mem_map_entries: &[LimineMemMapEntry], limine_hhdm
     let mut allocator = PHYSICAL_MEMORY_ALLOCATOR.lock();
     allocator.total_pages = (memory_size / 0x1000) as u32;
     allocator.bitmap = Some(Bitmap::from_memory_map(mem_map_entries, limine_hhdm_offset,allocator.total_pages));
-    allocator.free_list = Some(FreeList::from_bitmap(allocator.bitmap.as_ref().unwrap(), allocator.total_pages));
 
     for index in 0..allocator.total_pages {
         let bitmap = allocator.bitmap.as_ref().unwrap();
@@ -309,4 +361,37 @@ pub fn init(memory_size: u32, mem_map_entries: &[LimineMemMapEntry], limine_hhdm
             allocator.free_pages += 1;
         }
     }
+
+    allocator.refcounts = {
+        let total_pages = allocator.total_pages as usize;
+
+        let count = (total_pages * core::mem::size_of::<u32>())
+            .div_ceil(0x1000);
+
+        let first = allocator.bitmap
+            .as_mut()
+            .unwrap()
+            .search_free_ranges(count, total_pages as u32)
+            .expect("not enough space for refcounts");
+
+        for n in 0..count {
+            allocator.bitmap.as_mut().unwrap().set(first + n);
+        }
+
+        allocator.used_pages += count as u32;
+        allocator.free_pages -= count as u32;
+
+        let ptr = (Bitmap::index_to_addr(first) + limine_hhdm_offset)
+            as *mut u32;
+
+        let ref_slice = unsafe {
+            core::slice::from_raw_parts_mut(ptr, total_pages)
+        };
+
+        ref_slice.fill(0);
+
+        Some(ref_slice)
+    };
+
+    allocator.free_list = Some(FreeList::from_bitmap(allocator.bitmap.as_ref().unwrap(), allocator.total_pages));
 }

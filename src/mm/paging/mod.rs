@@ -12,6 +12,7 @@ pub const PAGE_WRITE_THROUGH_CACHE: u8  = 1 << 3;
 pub const PAGE_DISABLE_CACHE: u8        = 1 << 4;
 pub const PAGE_GLOBAL: u8               = 1 << 5;
 pub const PAGE_NO_EXECUTE: u8           = 1 << 6;
+pub const PAGE_COW: u8                  = 1 << 7;
 
 pub const PAGE_DEFAULT: u8              = PAGE_PRESENT | PAGE_WRITABLE;
 
@@ -89,9 +90,29 @@ impl PageEntry {
         if (flags & PAGE_DISABLE_CACHE)         != 0 {attribute |= 1 << 4}
         if (flags & PAGE_GLOBAL)                != 0 {attribute |= 1 << 8}
         if (flags & PAGE_NO_EXECUTE)            != 0 {attribute |= 1 << 63}
+        if (flags & PAGE_COW)                   != 0 {attribute |= 1 << 9}
 
         attribute
     }
+
+    // // P (0), RW (1), US (2), PWT (3), PCD (4), G (8), COW (9), NX (63)
+    // const MANAGED_FLAGS_MASK: u64 =
+    //     (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 63);
+
+    // fn alter_flags(&mut self, index: usize, new_flags: u8) {
+    //     if index >= 512 {
+    //         panic!("index out of bound !");
+    //     }
+
+    //     let current = unsafe { *self.entries.add(index) };
+    //     // preserve the physical frame + unmanaged bit (ex: Accessed, Dirty)
+    //     let preserved = current & !Self::MANAGED_FLAGS_MASK;
+    //     let updated = preserved | Self::flags_to_attr(new_flags);
+
+    //     unsafe {
+    //         core::ptr::write_volatile(self.entries.add(index), updated);
+    //     }
+    // }
 
     fn is_present(&self, index: usize) -> bool {
         (self.get(index) & 1) != 0
@@ -288,11 +309,13 @@ pub fn dealloc_pages(pml4_addr: VirtAddr, virt: VirtAddr, num_pages: usize) {
 }
 
 /// The caller is responsible for synchronization, so this function does not acquire the internal paging lock and operates only on low addresses.
-pub fn alloc_pages_low(pml4_addr: VirtAddr, VirtAddr(virt): VirtAddr, num_pages: u64, flags: u8) -> Result<(), ()>
+pub fn alloc_pages_low(pml4_addr: VirtAddr, VirtAddr(virt): VirtAddr, num_pages: u64, flags: u8, lock: &SpinLockIrqSave<()>) -> Result<(), ()>
 {
     if (virt >> 47) == 0x1FFFF {
         return Err(());
     }
+
+    let _guard = lock.lock();
 
     for i in 0..num_pages {
         let current_virt = VirtAddr(virt + 0x1000 * i);
@@ -322,7 +345,7 @@ pub fn alloc_pages_low(pml4_addr: VirtAddr, VirtAddr(virt): VirtAddr, num_pages:
 }
 
 /// same as `alloc_pages_low`
-pub fn dealloc_pages_low(pml4_addr: VirtAddr, virt: VirtAddr, num_pages: usize) -> Result<(), ()> {
+pub fn dealloc_pages_low(pml4_addr: VirtAddr, virt: VirtAddr, num_pages: usize, lock: &SpinLockIrqSave<()>) -> Result<(), ()> {
 
     if (virt.0 >> 47) == 0x1FFFF {
         return Err(());
@@ -336,7 +359,7 @@ pub fn dealloc_pages_low(pml4_addr: VirtAddr, virt: VirtAddr, num_pages: usize) 
         let current_virt = VirtAddr(virt.0 + deallocated as u64 * 0x1000);
 
         let frames_count = {
-            let _guard = PAGING_LOCK.lock();
+            let _guard = lock.lock();
             unmap_pages(pml4_addr, current_virt, &mut frames[..chunk_pages])
         };
 
@@ -349,6 +372,222 @@ pub fn dealloc_pages_low(pml4_addr: VirtAddr, virt: VirtAddr, num_pages: usize) 
         }
 
         deallocated += chunk_pages;
+    }
+
+    Ok(())
+}
+
+// pub(super) fn alter_page_flag_low(pml4_addr: VirtAddr, VirtAddr(virt): VirtAddr, num_pages: u64, flags: u8) -> Result<(), ()> {
+//     if (virt >> 47) == 0x1FFFF {
+//         return Err(());
+//     }
+
+//     let mut pml4 = PageEntry::from(pml4_addr);
+
+//     for i in 0..num_pages {
+//         let addr = virt + 0x1000 * i;
+
+//         let Some(mut pml3) = pml4.from_previous_level(((addr >> 39) & 0x1FF) as usize, false) else { continue; };
+//         let Some(mut pml2) = pml3.from_previous_level(((addr >> 30) & 0x1FF) as usize, false) else { continue; };
+//         let Some(mut pml1) = pml2.from_previous_level(((addr >> 21) & 0x1FF) as usize, false) else { continue; };
+
+//         let pml1_idx = ((addr >> 12) & 0x1FF) as usize;
+//         if pml1.is_present(pml1_idx) {
+//             pml1.alter_flags(pml1_idx, flags);
+//         }
+//     }
+
+//     crate::smp::send_broadcast_ipi(
+//         smp::IpiAction::TlbFlush {
+//             start: VirtAddr(virt),
+//             pages: num_pages as usize,
+//         },
+//         true,
+//     );
+
+//     Ok(())
+// }
+
+#[derive(Clone, Copy, Debug)]
+pub struct PageInfo {
+    pub phys: PhyAddr,
+    pub writable: bool,
+    pub user: bool,
+    pub no_execute: bool,
+    pub cow: bool,
+}
+
+impl PageInfo {
+    fn from_entry(entry: u64) -> Option<Self> {
+        // Bit 0 : Present
+        if (entry & (1 << 0)) == 0 {
+            return None;
+        }
+
+        Some(Self {
+            phys: PhyAddr(entry & 0x000F_FFFF_FFFF_F000),
+            writable: (entry & (1 << 1)) != 0,
+            user: (entry & (1 << 2)) != 0,
+            cow: (entry & (1 << 9)) != 0,
+            no_execute: (entry & (1 << 63)) != 0,
+        })
+    }
+}
+
+pub fn query_page(pml4_addr: VirtAddr, VirtAddr(addr): VirtAddr, lock: &SpinLockIrqSave<()>) -> Option<PageInfo> {
+    if (addr >> 47) == 0x1FFFF {
+        return None;
+    }
+
+    let _guard = lock.lock();
+
+    let mut pml4 = PageEntry::from(pml4_addr);
+
+    let mut pml3 = pml4.from_previous_level(((addr >> 39) & 0x1FF) as usize, false)?;
+    let mut pml2 = pml3.from_previous_level(((addr >> 30) & 0x1FF) as usize, false)?;
+    let pml1 = pml2.from_previous_level(((addr >> 21) & 0x1FF) as usize, false)?;
+
+    let entry = pml1.get(((addr >> 12) & 0x1FF) as usize);
+    PageInfo::from_entry(entry)
+}
+
+pub enum CowResult {
+    Resolved,
+    NotCow,
+    OutOfMemory,
+}
+
+pub fn resolve_cow_page(pml4_addr: VirtAddr, virt: VirtAddr, lock: &SpinLockIrqSave<()>) -> CowResult {
+    if (virt.0 >> 47) == 0x1FFFF {
+        return CowResult::NotCow;
+    }
+
+    let page_virt = VirtAddr(virt.0 & !0xFFF);
+
+    {
+        let _guard = lock.lock();
+
+        let mut pml4 = PageEntry::from(pml4_addr);
+        let Some(mut pml3) = pml4.from_previous_level(((page_virt.0 >> 39) & 0x1FF) as usize, false) else {
+            return CowResult::NotCow;
+        };
+        let Some(mut pml2) = pml3.from_previous_level(((page_virt.0 >> 30) & 0x1FF) as usize, false) else {
+            return CowResult::NotCow;
+        };
+        let Some(pml1) = pml2.from_previous_level(((page_virt.0 >> 21) & 0x1FF) as usize, false) else {
+            return CowResult::NotCow;
+        };
+
+        let pml1_idx = ((page_virt.0 >> 12) & 0x1FF) as usize;
+        let entry = pml1.get(pml1_idx);
+        let Some(info) = PageInfo::from_entry(entry) else {
+            return CowResult::NotCow;
+        };
+
+        if !info.cow {
+            return CowResult::NotCow;
+        }
+
+        let Some(new_phys) = super::physical::PHYSICAL_MEMORY_ALLOCATOR.lock().make_page_unique(info.phys) else {
+            return CowResult::OutOfMemory;
+        };
+
+        let preserved_flags = entry & !0x000F_FFFF_FFFF_F000;
+        let updated = (preserved_flags | (1 << 1)) & !(1 << 9) | new_phys.0;
+        unsafe {
+            core::ptr::write_volatile(pml1.entries.add(pml1_idx), updated);
+        }
+    }
+
+    crate::smp::send_broadcast_ipi(
+        smp::IpiAction::TlbFlush {
+            start: page_virt,
+            pages: 1,
+        },
+        true,
+    );
+
+    CowResult::Resolved
+}
+
+pub fn clone_range_cow(
+    src_pml4: VirtAddr,
+    dst_pml4: VirtAddr,
+    VirtAddr(start): VirtAddr,
+    num_pages: usize,
+    src_lock: &SpinLockIrqSave<()>,
+    dst_lock: &SpinLockIrqSave<()>
+) -> Result<(), ()> {
+    if (start >> 47) == 0x1FFFF {
+        return Err(());
+    }
+
+    let start_page = start & !0xFFF;
+    let mut touched_cow = false;
+
+    let mut src_p4 = PageEntry::from(src_pml4);
+    let mut dst_p4 = PageEntry::from(dst_pml4);
+
+    {
+        // this is so uncomfortable, I really dont like this !!
+        let _src_guard = src_lock.lock();
+        let _dst_guard = dst_lock.lock();
+        
+        for i in 0..num_pages {
+            let addr = start_page + (i as u64) * 0x1000;
+
+            let p4_idx = ((addr >> 39) & 0x1FF) as usize;
+            let p3_idx = ((addr >> 30) & 0x1FF) as usize;
+            let p2_idx = ((addr >> 21) & 0x1FF) as usize;
+            let p1_idx = ((addr >> 12) & 0x1FF) as usize;
+
+            // if any level of the source doenst exist, there is nothing to do
+            let Some(mut src_p3) = src_p4.from_previous_level(p4_idx, false) else { continue; };
+            let Some(mut src_p2) = src_p3.from_previous_level(p3_idx, false) else { continue; };
+            let Some(src_p1) = src_p2.from_previous_level(p2_idx, false) else { continue; };
+
+            let entry = src_p1.get(p1_idx);
+            let Some(info) = PageInfo::from_entry(entry) else { continue; };
+
+            // all the level in the destination must exist here !
+            let mut dst_p3 = dst_p4.from_previous_level(p4_idx, true).ok_or(())?;
+            let mut dst_p2 = dst_p3.from_previous_level(p3_idx, true).ok_or(())?;
+            let dst_p1 = dst_p2.from_previous_level(p2_idx, true).ok_or(())?;
+
+            // if the page is writable or already marked as COW, we clear the RW bit and set the COW bit 
+            let new_entry = if info.writable || info.cow {
+                let cow_entry = (entry & !(1 << 1)) | (1 << 9);
+                if info.writable {
+                    unsafe {
+                        core::ptr::write_volatile(src_p1.entries.add(p1_idx), cow_entry);
+                    }
+                    touched_cow = true;
+                }
+                cow_entry
+            } else {
+                // nothing to do, page already read only
+                entry
+            };
+
+            // realloc the frame to increase the refcount
+            super::physical::PHYSICAL_MEMORY_ALLOCATOR
+            .lock()
+            .realloc_page(info.phys);
+
+            unsafe {
+                core::ptr::write_volatile(dst_p1.entries.add(p1_idx), new_entry);
+            }
+        }
+    }
+
+    if touched_cow {
+        crate::smp::send_broadcast_ipi(
+            smp::IpiAction::TlbFlush {
+                start: VirtAddr(start_page),
+                pages: num_pages,
+            },
+            true,
+        );
     }
 
     Ok(())
